@@ -1,1 +1,0 @@
-curl -L "$BASE/dl?query=$VIDEO&kind=video" -o video.mp4

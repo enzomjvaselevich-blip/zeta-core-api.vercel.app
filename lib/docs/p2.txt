@@ -1,2 +1,0 @@
-'$BASE/ytmp4?query=$VIDEO&quality=720p'
-'$BASE/dl?query=$VIDEO&kind=video'
