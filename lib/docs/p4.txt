@@ -1,0 +1,5 @@
+const base = "https://tu-dominio";
+const video = "https://youtu.be/ID";
+const url = base + "/ytmp4?query=" + encodeURIComponent(video) + "&quality=720p";
+const data = await (await fetch(url)).json();
+console.log(data.descarga_directa);
