@@ -1,0 +1,1 @@
+curl -s "https://x/ytmp4?query=abc&quality=720p"
