@@ -319,6 +319,79 @@ function borrarCarpetaTemp(carpeta){
 if(!carpeta)return;
 try{nodeFs.rmSync(carpeta,{recursive:true,force:true});}catch(e){}
 }
+// Validacion estructural de MP4 (exigida por el dueno tras ver MP4 truncados):
+// recorre las cajas de nivel superior (offset + tamano big-endian) SIN cargar
+// el archivo en memoria y exige que la suma cierre EXACTAMENTE en EOF con moov
+// presente. Un archivo truncado (stream cortado a mitad de un mdat) NO pasa y
+// jamas se entrega: sale error 5xx reintentar en su lugar.
+function mp4CierraEnEof(archivo){
+let fd=null;
+try{
+fd=nodeFs.openSync(archivo,'r');
+const peso=nodeFs.fstatSync(fd).size;
+if(peso<32)return false;
+const buf8=Buffer.alloc(8);
+let off=0,moov=false;
+while(off<peso){
+if(nodeFs.readSync(fd,buf8,0,8,off)<8)return false;
+const size=buf8.readUInt32BE(0);
+const tipo=buf8.slice(4,8).toString('latin1');
+if(tipo==='moov')moov=true;
+if(size===0)return moov;
+if(size<8)return false;
+if(off+size>peso)return false;
+off+=size;
+}
+return moov&&off===peso;
+}catch(e){return false;}
+finally{try{if(fd!==null)nodeFs.closeSync(fd);}catch(e){}}
+}
+// Cache de archivos ya muxados y validados en /tmp de la instancia (vive mientras
+// la lambda este tibia): GET repetido del mismo video entrega EL MISMO archivo
+// (tamano identico garantizado entre descargas) y HEAD responde Content-Length
+// real al instante. TTL 10 min, maximo 2 archivos (limite de /tmp).
+const MUX_ARCHIVO_TTL=10*60*1000;
+const muxArchivoCache=new Map();
+function limpiarCacheMux(){
+const ahora=Date.now();
+for(const [clave,entrada] of muxArchivoCache){
+if(entrada.expiresAt<=ahora){borrarCarpetaTemp(entrada.carpeta);muxArchivoCache.delete(clave);}
+}
+while(muxArchivoCache.size>2){
+const masVieja=muxArchivoCache.keys().next().value;
+const entrada=muxArchivoCache.get(masVieja);
+borrarCarpetaTemp(entrada.carpeta);
+muxArchivoCache.delete(masVieja);
+}
+}
+function guardarArchivoMuxCache(clave,mux){
+limpiarCacheMux();
+muxArchivoCache.set(clave,{archivo:mux.archivo,carpeta:mux.carpeta,peso:mux.peso,calidad:mux.calidad,expiresAt:Date.now()+MUX_ARCHIVO_TTL});
+}
+function buscarArchivoMuxCache(clave){
+limpiarCacheMux();
+const entrada=muxArchivoCache.get(clave);
+if(!entrada)return null;
+try{if(nodeFs.statSync(entrada.archivo).size===entrada.peso)return entrada;}catch(e){}
+muxArchivoCache.delete(clave);
+return null;
+}
+// Duracion real para /ytmp4 cuando el extractor ganador no la trae (savetube
+// y y2down devuelven 0 y el bot mostraba duracion 0): scrape liviano de la
+// pagina watch leyendo lengthSeconds del ytInitialPlayerResponse, cache 1h.
+const duracionYoutubeCache=new Map();
+async function obtenerDuracionYoutube(videoId){
+const cacheada=duracionYoutubeCache.get(videoId);
+if(cacheada&&cacheada.expiresAt>Date.now())return cacheada.segundos;
+try{
+const r=await fetch('https://www.youtube.com/watch?v='+videoId+'&hl=es',{headers:{'User-Agent':BROWSER_UA,'Accept-Language':'es-AR,es;q=0.9'},signal:AbortSignal.timeout(5000)});
+const t=await r.text();
+const m=t.match(/"lengthSeconds":"(\d+)"/);
+const seg=m?Number(m[1]):0;
+if(seg>0)duracionYoutubeCache.set(videoId,{segundos:seg,expiresAt:Date.now()+60*60*1000});
+return seg;
+}catch(e){return 0;}
+}
 
 // Tamano total del stream via Range bytes=0-0 (googlevideo soporta 206).
 // Devuelve 0 si no soporta rangos: la bajada caera a single-stream.
@@ -451,6 +524,7 @@ hijo.on('exit',(c)=>{clearTimeout(alarma);if(!termino){termino=true;resolvio(Num
 });
 const peso=nodeFs.existsSync(fSalida)?nodeFs.statSync(fSalida).size:0;
 if(codigo!==0||peso<10240){borrarCarpetaTemp(carpeta);return {ok:false,razon:'ffmpeg '+codigo+' (peso '+peso+'B)'};}
+if(!mp4CierraEnEof(fSalida)){borrarCarpetaTemp(carpeta);return {ok:false,razon:'mp4 truncado o sin moov tras el mux'};}
 console.log('[dl][mux] '+alturaPedido+'p combinado: '+Math.round(peso/1048576)+'MB en '+Math.round((Date.now()-t0)/1000)+'s');
 return {ok:true,archivo:fSalida,carpeta,peso,calidad:alturaPedido+'p'};
 }catch(e){
@@ -461,12 +535,14 @@ return {ok:false,razon:String(e&&e.message||e).slice(0,100)};
 
 // Entrega un archivo local ya combinado, con soporte de Range (una sola
 // gama: los jugadores de WhatsApp piden bytes=0-). Limpieza SIEMPRE en close.
-function streamArchivoMux(req,res,sendJson,requestId,mux){
+function streamArchivoMux(req,res,sendJson,requestId,mux,mantenerArchivo){
 const {archivo,carpeta}=mux;
 let peso=0;
 try{peso=nodeFs.statSync(archivo).size;}catch(e){borrarCarpetaTemp(carpeta);return sendJson(502,{ok:false,error:'MUX_TEMPORAL_PERDIDO',message:'El archivo combinado desaparecio antes de enviarse.'});}
 let limpiado=false;
-const limpiar=()=>{if(!limpiado){limpiado=true;borrarCarpetaTemp(carpeta);}};
+// mantenerArchivo=true: el archivo queda en el cache muxArchivoCache para los
+// proximos GET (tamano identico) y HEAD (Content-Length real); se limpia por TTL/LRU.
+const limpiar=()=>{if(!limpiado&&!mantenerArchivo){limpiado=true;borrarCarpetaTemp(carpeta);}};
 res.on('close',limpiar);
 try{res.removeHeader('Content-Encoding');}catch(e){}
 res.removeHeader('Transfer-Encoding');
@@ -768,7 +844,9 @@ const calidadPedido=qualityParam==='best'?'best':qualityParam;
 const extDefault=kind==='audio'?'m4a':'mp4';
 const cacheKey=videoId+'|'+kind+'|'+calidadPedido;
 const cacheado=dlMediaCache.get(cacheKey);
-if(cacheado&&cacheado.expiresAt>Date.now()){
+// kind=video NUNCA streamea URLs crudas cacheadas (salian DASH truncados):
+// el video siempre pasa por el bloque de archivo local muxado+validado.
+if(cacheado&&cacheado.expiresAt>Date.now()&&kind!=='video'){
 const probeCacheado=cacheado.sinRangos?await probeMediaFlujo(cacheado.url):await probeMedia(cacheado.url,cacheado.headers||{});
 if(probeCacheado===200||probeCacheado===206){
 console.log('[dl] cache hit ('+(cacheado.fuente||'-')+') probe='+probeCacheado);
@@ -952,21 +1030,105 @@ return {ok:true,url:r1.url,headers:r1.headers,detalle:r1.detalle,ext:r1.ext,sinR
 }
 return null;
 };
-// MUX REAL 480p+: los pedidos explicitos de 480p/720p+ se resuelven aki con
-// video adaptativo + audio combinados por ffmpeg (la escalera de abajo solo
-// entrega progresivos con audio). Cualquier fallo degrada a la escalera.
-if(kind==='video'&&/^(?:480|720|1080|1440|2160)p$/.test(calidadPedido)&&binFfmpeg()){
-const presupuestoMux=Math.min(42000,dlDeadline-Date.now()-9000);
-if(presupuestoMux>12000){
-console.log('[dl][mux] intento '+calidadPedido+' combinado para '+videoId+' (presupuesto '+Math.round(presupuestoMux/1000)+'s)');
-const mux=await muxVideoCalidad(videoId,Number(calidadPedido.slice(0,-1)),presupuestoMux);
-if(mux&&mux.ok){
-intentos.push({capa:'mux',objetivo:calidadPedido,resultado:'ok '+Math.round(mux.peso/1048576)+'MB',ms:Date.now()-tInicioDl});
-return streamArchivoMux(req,res,sendJson,requestId,mux);
+// VIDEO — JAMAS streameo crudo de googlevideo (evidencia en vivo: la escalera
+// streameaba DASH crudo y la respuesta moria a mitad de un moof/mdat con HTTP
+// 200, sin Content-Length y con cajas que no cierran: WhatsApp no puede
+// reproducirlo). Ahora TODO video sale de un archivo local: se baja completo
+// a /tmp, se remuxea con ffmpeg (-c copy -movflags +faststart: ftyp+moov+mdat)
+// y se VALIDA caja por caja antes de responder; si no cierra exacto en EOF se
+// degrada la calidad o se responde 502 reintentar, NUNCA 200 con truncado.
+if(kind==='video'){
+const esHead=req.method==='HEAD';
+const bin=binFfmpeg();
+const entregarArchivoVideo=(mux,cacheable,clave)=>{
+if(cacheable)guardarArchivoMuxCache(clave,mux);
+if(esHead){
+// HEAD con Content-Length real (antes devolvia 0): WhatsApp lo consulta.
+res.writeHead(200,{'Content-Type':'video/mp4','Content-Length':mux.peso,'Accept-Ranges':'bytes','Content-Disposition':'inline'});
+return res.end();
 }
-intentos.push({capa:'mux',objetivo:calidadPedido,resultado:mux?mux.razon:'sin ffmpeg',ms:Date.now()-tInicioDl});
-console.log('[dl][mux] '+calidadPedido+' fallo, sigue la escalera: '+(mux?mux.razon:''));
+return streamArchivoMux(req,res,sendJson,requestId,mux,true);
+};
+const intentarMuxLadder=async(vid)=>{
+if(!bin)return null;
+const hPedida=/^(?:480|720|1080|1440|2160)p$/.test(calidadPedido)?Number(calidadPedido.slice(0,-1)):0;
+const alturas=hPedida?[hPedida,...[720,480,360].filter(h=>h<hPedida)]:[1080,720,480,360];
+for(const h of alturas){
+if(Date.now()>dlDeadline-17000)break;
+const m=await muxVideoCalidad(vid,h,Math.max(8000,dlDeadline-Date.now()-6000));
+intentos.push({capa:'mux',objetivo:h+'p',resultado:m&&m.ok?('ok '+Math.round(m.peso/1048576)+'MB validado'):(m?m.razon:'sin ffmpeg'),ms:Date.now()-tInicioDl});
+if(m&&m.ok)return m;
 }
+return null;
+};
+const bajarProgresivoValidado=async(vid)=>{
+if(!bin)return null;
+let salidaProg=null;
+try{salidaProg=await correrCascada('18',true);}catch(e){}
+if(!salidaProg||!salidaProg.url)return null;
+const carpeta=nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(),'mux-'));
+const fProg=nodePath.join(carpeta,'progresivo.mp4');
+try{
+const total=await totalStream(salidaProg.url);
+const presupuestoBaja=Math.max(6000,dlDeadline-Date.now()-7000);
+if(total>0){await bajarADiscoRangos(salidaProg.url,total,fProg,presupuestoBaja);}
+else{await bajarADisco(salidaProg.url,fProg,300*1048576,presupuestoBaja);}
+let fFinal=fProg;
+if(nodeFs.existsSync(fFinal)&&nodeFs.statSync(fFinal).size>=10240&&!mp4CierraEnEof(fFinal)){
+// El progresivo no cierra (stream cortado): remux faststart reconstruye
+// las cajas; si el remux tampoco cierra, se descarta.
+const fArreglado=nodePath.join(carpeta,'arreglado.mp4');
+const codigo=await new Promise((resolvio)=>{
+const hijo=require('node:child_process').spawn(bin,['-y','-i',fProg,'-c','copy','-movflags','+faststart',fArreglado],{stdio:['ignore','ignore','ignore']});
+const alarma=setTimeout(()=>{try{hijo.kill('SIGKILL');}catch(e){}},20000);
+hijo.on('error',()=>{clearTimeout(alarma);resolvio(-1);});
+hijo.on('exit',(c)=>{clearTimeout(alarma);resolvio(Number(c===null?-1:c));});
+});
+if(codigo===0&&nodeFs.existsSync(fArreglado)&&mp4CierraEnEof(fArreglado))fFinal=fArreglado;
+}
+if(fFinal===fProg&&!mp4CierraEnEof(fFinal))return null;
+const mux={ok:true,archivo:fFinal,carpeta,peso:nodeFs.statSync(fFinal).size,calidad:'360p'};
+intentos.push({capa:'progresivo',objetivo:'18',resultado:'ok '+Math.round(mux.peso/1048576)+'MB validado',ms:Date.now()-tInicioDl});
+return mux;
+}catch(e){
+console.log('[dl][progresivo] fallo: '+String(e&&e.message||e).slice(0,110));
+borrarCarpetaTemp(carpeta);
+return null;
+}
+};
+// 1) cache: GET repetido del mismo video entrega el MISMO archivo (tamano
+// identico garantizado) y HEAD responde al instante con Content-Length real.
+const cacheMux=buscarArchivoMuxCache(videoId+'|'+calidadPedido);
+if(cacheMux){
+intentos.push({capa:'mux-cache',objetivo:calidadPedido,resultado:'ok '+Math.round(cacheMux.peso/1048576)+'MB (archivo reutilizado)',ms:Date.now()-tInicioDl});
+return entregarArchivoVideo(cacheMux,false,'');
+}
+// 2) escalera de mux por altura: la pedida primero, luego degradacion (un
+// video completo en 360p vale mas que uno truncado en 1080p).
+let mux=await intentarMuxLadder(videoId);
+// 3) progresivo itag 18 bajado COMPLETO a disco + validado (sin remux si la
+// estructura ya cierra).
+if(!mux)mux=await bajarProgresivoValidado(videoId);
+// 4) plan B por texto: alternativos de la misma busqueda con el presupuesto
+// restante (solo mux: bajar+validar progresivo ya no entra en el tiempo).
+if(!mux&&Array.isArray(listaDlBusqueda)&&listaDlBusqueda.length>1){
+for(const cand of listaDlBusqueda.slice(1)){
+if(Date.now()>dlDeadline-25000)break;
+const vidAlt=String(cand.videoId||'');
+if(!vidAlt||vidAlt===videoId)continue;
+console.log('[dl] plan B video: probando alternativo '+vidAlt+' ('+String(cand.titulo||'').slice(0,40)+')');
+videoId=vidAlt;
+claveCliente=vidAlt+'|'+kind;
+mux=await intentarMuxLadder(vidAlt);
+if(mux)break;
+}
+}
+if(mux){
+console.log('[dl] video completo entregado: '+mux.calidad+' '+Math.round(mux.peso/1048576)+'MB total='+(Date.now()-tInicioDl)+'ms');
+return entregarArchivoVideo(mux,true,videoId+'|'+calidadPedido);
+}
+// 5) sin archivo valido: error limpio (JAMAS 200 con archivo cortado).
+return sendJson(502,{ok:false,error:'VIDEO_INCOMPLETO',reintentar:true,message:'No se pudo obtener un video COMPLETO y validado (estructura MP4 cierra exacta en EOF) dentro del presupuesto de la funcion. Nunca se entrega un archivo truncado: reintenta (Vercel rota la IP de salida) o pide una calidad menor.',intentos:[...intentos.slice(-6)]});
 }
 // Pasada 1 con la calidad pedida; si falla y el deadline lo permite, pasadas
 // siguientes con calidades degradadas (y la 2da con sesion anonima renovada).
@@ -1199,7 +1361,7 @@ canal:canalFinal,
 link,
 visitas:Number(basic.view_count)||searchMeta?.visitas||0,
 likes:Number(basic.like_count)||0,
-duracion_segundos:Number(basic.duration)||searchMeta?.duracion||0,
+duracion_segundos:Number(basic.duration)||searchMeta?.duracion||(!isAudio?await obtenerDuracionYoutube(videoId):0),
 videoId:videoId,
 url_original:link,
 // Los URLs de googlevideo vienen amarrados a la IP que los resolvio
