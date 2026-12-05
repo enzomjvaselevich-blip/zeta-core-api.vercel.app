@@ -558,6 +558,26 @@ return {ok:false,razon:String(e&&e.message||e).slice(0,100)};
 }
 }
 
+// Duracion REAL de un archivo local segun ffmpeg (parsea "Duration: HH:MM:SS.xx"
+// del stderr de ffmpeg -i; ffmpeg-static no trae ffprobe). Devuelve 0 si no se
+// pudo leer. Sirve para validar que un bajado por fuente externa (savenow) esta
+// COMPLETO y no es un truncado con cajas rearmadas por el remux.
+function duracionFfmpeg(bin,archivo){
+return new Promise((resolvio)=>{
+try{
+const hijo=require('node:child_process').spawn(bin,['-i',archivo],{stdio:['ignore','pipe','pipe']});
+let err='';
+hijo.stderr.on('data',(d)=>{err+=String(d);if(err.length>65536){try{hijo.kill('SIGKILL');}catch(e){}}});
+hijo.on('error',()=>resolvio(0));
+hijo.on('exit',()=>{
+const m=err.match(/Duration:\s*(\d+):(\d+):(\d+)\.\d+/);
+resolvio(m?Number(m[1])*3600+Number(m[2])*60+Number(m[3]):0);
+});
+setTimeout(()=>{try{hijo.kill('SIGKILL');}catch(e){}},8000);
+}catch(e){resolvio(0);}
+});
+}
+
 // Entrega un archivo local ya combinado, con soporte de Range (una sola
 // gama: los jugadores de WhatsApp piden bytes=0-). Limpieza SIEMPRE en close.
 function streamArchivoMux(req,res,sendJson,requestId,mux,mantenerArchivo){
@@ -1133,9 +1153,16 @@ if(salidaProg&&salidaProg.url)urlProg=salidaProg.url;
 }catch(e){}
 }
 if(!urlProg)return null;
-if(/savenow\.to$/.test((()=>{try{return new URL(urlProg).host;}catch(e){return '';}})())){
-console.log('[dl][progresivo] link savenow descartado (0.3MB/s, truncaria el archivo)');
-return null;
+let esSavenow=false;
+try{esSavenow=/savenow\.to$/.test(new URL(urlProg).host);}catch(e){}
+if(esSavenow){
+// savenow (y2down) va a ~0.3MB/s y no da Range ni tamano total: una bajada
+// parcial produce un archivo que el remux puede REARMAR con moov valido (cajas
+// que cierran en EOF) pero de duracion corta: un truncado disfrazado. Se
+// acepta SOLO si la duracion que reporta ffmpeg coincide con la real del
+// video (scrape de lengthSeconds); en videos largos el presupuesto corta la
+// bajada y la validacion lo rechaza (502 reintentar, nunca 200 con recorte).
+console.log('[dl][progresivo] link savenow: se intentara con validacion estricta de duracion');
 }
 const carpeta=nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(),'mux-'));
 const fProg=nodePath.join(carpeta,'progresivo.mp4');
@@ -1165,7 +1192,16 @@ hijo.on('exit',(c)=>{clearTimeout(alarma);resolvio(Number(c===null?-1:c));});
 });
 if(codigo===0&&nodeFs.existsSync(fArreglado)&&mp4CierraEnEof(fArreglado))fFinal=fArreglado;
 }
-if(fFinal===fProg&&!mp4CierraEnEof(fFinal))return null;
+if(fFinal===fProg&&!mp4CierraEnEof(fFinal)){borrarCarpetaTemp(carpeta);return null;}
+if(esSavenow){
+const esperada=await obtenerDuracionYoutube(vid);
+const medida=esperada>0?await duracionFfmpeg(bin,fFinal):0;
+if(!(esperada>0&&medida>0)||medida<esperada-3){
+console.log('[dl][progresivo] savenow RECHAZADO: duracion ffmpeg '+medida+'s vs esperada '+esperada+'s (archivo incompleto)');
+borrarCarpetaTemp(carpeta);
+return null;
+}
+}
 const mux={ok:true,archivo:fFinal,carpeta,peso:nodeFs.statSync(fFinal).size,calidad:'360p'};
 intentos.push({capa:'progresivo',objetivo:'18',resultado:'ok '+Math.round(mux.peso/1048576)+'MB validado',ms:Date.now()-tInicioDl});
 return mux;
@@ -1521,7 +1557,7 @@ if(pathname==='/gacha/tirar'){
 return require('../lib/gacha-tirar')(req,res);
 }
 if(pathname==='/status'){
-return sendJson(200,{ok:true,servicio:'ZETA-CORE API',secureApi_cargada:!secureApiLoadError,secureApi_error:secureApiLoadError?String(secureApiLoadError&&secureApiLoadError.message||secureApiLoadError).slice(0,300):undefined,youtube_cookie_configurada:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie),youtube_cookie_vigente:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie)&&secureApi.cookieManualVigente()!==false,youtube_visitor_data_configurada:!!(process.env.YOUTUBE_VISITOR_DATA||process.env.youtube_visitor_data),precalentamiento:(secureApi.estadoPrecalentamiento&&typeof secureApi.estadoPrecalentamiento==='function')?secureApi.estadoPrecalentamiento():null,sesion_anonima:(secureApi.estadoSesionAnonima?typeof secureApi.estadoSesionAnonima==='function'?secureApi.estadoSesionAnonima():{activa:false}:{activa:false}),dl_key_configurada:!!(process.env.DL_KEY||process.env.dl_key),capas_activas:['scraping_directo','potoken_botguard','savetube','y2down'],build:'formatos-unicos-1',configuracion_dueno:'no requerida: la API auto-gestiona su sesion anonima y su PO token BotGuard en memoria',admin_password_configurada:!!(process.env.ADMIN_PASSWORD||process.env.admin_password),endpoints:['/ytmp4','/ytmp3','/ytsearch','/tiktok','/ttsearch','/xvideo','/instagram','/facebook','/dl','/status']});
+return sendJson(200,{ok:true,servicio:'ZETA-CORE API',secureApi_cargada:!secureApiLoadError,secureApi_error:secureApiLoadError?String(secureApiLoadError&&secureApiLoadError.message||secureApiLoadError).slice(0,300):undefined,youtube_cookie_configurada:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie),youtube_cookie_vigente:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie)&&secureApi.cookieManualVigente()!==false,youtube_visitor_data_configurada:!!(process.env.YOUTUBE_VISITOR_DATA||process.env.youtube_visitor_data),precalentamiento:(secureApi.estadoPrecalentamiento&&typeof secureApi.estadoPrecalentamiento==='function')?secureApi.estadoPrecalentamiento():null,sesion_anonima:(secureApi.estadoSesionAnonima?typeof secureApi.estadoSesionAnonima==='function'?secureApi.estadoSesionAnonima():{activa:false}:{activa:false}),dl_key_configurada:!!(process.env.DL_KEY||process.env.dl_key),capas_activas:['scraping_directo','potoken_botguard','savetube','y2down'],build:'formatos-unicos-2',configuracion_dueno:'no requerida: la API auto-gestiona su sesion anonima y su PO token BotGuard en memoria',admin_password_configurada:!!(process.env.ADMIN_PASSWORD||process.env.admin_password),endpoints:['/ytmp4','/ytmp3','/ytsearch','/tiktok','/ttsearch','/xvideo','/instagram','/facebook','/dl','/status']});
 }
 return sendJson(404,{ok:false,message:'Ruta no encontrada: '+pathname});
 }catch(error){
