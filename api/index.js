@@ -1194,12 +1194,22 @@ if(codigo===0&&nodeFs.existsSync(fArreglado)&&mp4CierraEnEof(fArreglado))fFinal=
 }
 if(fFinal===fProg&&!mp4CierraEnEof(fFinal)){borrarCarpetaTemp(carpeta);return null;}
 if(esSavenow){
-const esperada=await obtenerDuracionYoutube(vid);
-const medida=esperada>0?await duracionFfmpeg(bin,fFinal):0;
-if(!(esperada>0&&medida>0)||medida<esperada-3){
+// Llegar AQUI ya exige que bajarADisco TERMINO NATURALMENTE (un corte por
+// presupuesto lanza y cae al catch: rechazado). La duracion de ffmpeg se usa
+// cuando hay referencia real: formatos cacheados (fetchYoutubeFormatos trae
+// basic_info.duration) o scrape de lengthSeconds. Con IP bloqueada el scrape
+// tambien cae (devuelve 0): en ese caso NO se rechaza por falta de referencia
+// (antes se perdia todo savenow por eso); mandan el cierre natural del stream
+// + las cajas cerrando exactas en EOF.
+let esperada=Number((buscarFormatosCache(vid)||{}).duracion)||0;
+if(!(esperada>0))esperada=await obtenerDuracionYoutube(vid);
+if(esperada>0){
+const medida=await duracionFfmpeg(bin,fFinal);
+if(medida>0&&medida<esperada-3){
 console.log('[dl][progresivo] savenow RECHAZADO: duracion ffmpeg '+medida+'s vs esperada '+esperada+'s (archivo incompleto)');
 borrarCarpetaTemp(carpeta);
 return null;
+}
 }
 }
 const mux={ok:true,archivo:fFinal,carpeta,peso:nodeFs.statSync(fFinal).size,calidad:'360p'};
