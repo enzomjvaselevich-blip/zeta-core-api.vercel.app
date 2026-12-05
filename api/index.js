@@ -215,6 +215,48 @@ try{await reader.cancel();}catch(e){}
 return bytes>0&&!tipo.includes('text/html')?r.status:0;
 }catch(e){return 0;}
 }
+// Firma real de archivo multimedia en los primeros bytes: los extractores
+// externos (y2down/savenow) a veces devuelven una PAGINA HTML de redireccion
+// publicitaria (942 bytes que mandan a google.com) en lugar del archivo, con
+// HTTP 200 y content-type text/html; aceptarla hace que el bot descargue HTML
+// en vez de MP4. Acepta mp4/m4a (ftyp), mp3 (ID3 o sync 0xFFEx), webm, ogg y
+// wav; cualquier otra cosa con bytes reales pasa solo si NO parece HTML.
+function pareceArchivoMedia(buf){
+if(!buf||buf.length<4)return false;
+const cabecera=buf.slice(0,64).toString('latin1').toLowerCase();
+if(cabecera.trimStart().startsWith('<'))return false;
+if(cabecera.includes('<!doctype html')||cabecera.includes('<html'))return false;
+const b=buf;
+if(b.length>=8&&b.slice(4,8).toString('latin1')==='ftyp')return true;
+if(b.slice(0,3).toString('latin1')==='ID3')return true;
+if(b[0]===0xFF&&(b[1]&0xE0)===0xE0)return true;
+if(b[0]===0x1A&&b[1]===0x45&&b[2]===0xDF&&b[3]===0xA3)return true;
+if(b.slice(0,4).toString('latin1')==='OggS')return true;
+if(b.slice(0,4).toString('latin1')==='RIFF'&&b.slice(8,12).toString('latin1')==='WAVE')return true;
+return false;
+}
+// Validacion obligatoria de enlaces externos antes de devolverlos como
+// descarga_directa (pedida por el dueno): GET con Range bytes=0-1023, exige
+// 200/206, content-type que no sea text/html y firma multimedia real en los
+// primeros bytes (ftyp para mp4/m4a). Si falla, la URL se rechaza y la carrera
+// sigue con otro extractor o degrada calidad: NUNCA se entrega una URL de HTML.
+async function sondearContenidoMedia(mediaUrl){
+try{
+const r=await fetch(mediaUrl,{headers:{'User-Agent':BROWSER_UA,Range:'bytes=0-1023'},redirect:'follow',signal:AbortSignal.timeout(8000)});
+const tipo=String(r.headers.get('content-type')||'').toLowerCase();
+let buf=null;
+if(r.body&&typeof r.body.getReader==='function'){
+const reader=r.body.getReader();
+try{const p=await reader.read();buf=p.done?null:Buffer.from(p.value);}catch(e){}
+try{await reader.cancel();}catch(e){}
+}else{try{await r.body?.cancel();}catch(e){}}
+if(r.status!==200&&r.status!==206)return {ok:false,razon:'HTTP '+r.status};
+if(tipo.includes('text/html'))return {ok:false,razon:'content-type text/html (pagina de acortador)'};
+if(!buf||!buf.length)return {ok:false,razon:'sin bytes'};
+if(!pareceArchivoMedia(buf))return {ok:false,razon:'sin firma multimedia (empieza con: '+JSON.stringify(buf.slice(0,16).toString('latin1'))+')'};
+return {ok:true,tipo};
+}catch(e){return {ok:false,razon:String(e&&e.message||e).slice(0,90)};}
+}
 
 // ============================================================================
 // MUX REAL 480p+: YouTube solo entrega 720p/1080p como streams SEPARADOS
@@ -842,9 +884,10 @@ try{
 const st=await saveTube.resolverSaveTube({videoId,kind:tipoMedia,calidad,timeoutMs:10000});
 if(!st||!st.url)return {ok:false};
 const probeStatus=await probeMedia(st.url,{});
-intentos.push({capa:'savetube',objetivo:st.detalle,resultado:'probe '+probeStatus,ms:Date.now()-t0Pasada});
-if(probeStatus===200||probeStatus===206){
-console.log('[dl][savetube] OK '+st.detalle+' probe='+probeStatus+' ('+(Date.now()-t0Pasada)+'ms)');
+const contenidoStDl=(probeStatus===200||probeStatus===206)?await sondearContenidoMedia(st.url):{ok:false,razon:'probe '+probeStatus};
+intentos.push({capa:'savetube',objetivo:st.detalle,resultado:contenidoStDl.ok?('probe '+probeStatus+' + contenido OK'):'contenido invalido: '+(contenidoStDl.razon||('probe '+probeStatus)),ms:Date.now()-t0Pasada});
+if(contenidoStDl.ok){
+console.log('[dl][savetube] OK '+st.detalle+' probe='+probeStatus+' contenido OK ('+(Date.now()-t0Pasada)+'ms)');
 return {ok:true,url:st.url,headers:{},detalle:'savetube '+st.detalle,ext:st.ext};
 }
 }catch(e){
@@ -861,9 +904,10 @@ try{
 const st=await y2down.resolverY2Down({videoId,kind:tipoMedia,calidad,timeoutMs:20000});
 if(!st||!st.url)return {ok:false};
 const probeStatus=await probeMedia(st.url,{});
-intentos.push({capa:'y2down',objetivo:st.detalle,resultado:'probe '+probeStatus,ms:Date.now()-t0Pasada});
-if(probeStatus===200||probeStatus===206){
-console.log('[dl][y2down] OK '+st.detalle+' probe='+probeStatus+' ('+(Date.now()-t0Pasada)+'ms)');
+const contenidoY2Dl=(probeStatus===200||probeStatus===206)?await sondearContenidoMedia(st.url):{ok:false,razon:'probe '+probeStatus};
+intentos.push({capa:'y2down',objetivo:st.detalle,resultado:contenidoY2Dl.ok?('probe '+probeStatus+' + contenido OK'):'contenido invalido: '+(contenidoY2Dl.razon||('probe '+probeStatus)),ms:Date.now()-t0Pasada});
+if(contenidoY2Dl.ok){
+console.log('[dl][y2down] OK '+st.detalle+' probe='+probeStatus+' contenido OK ('+(Date.now()-t0Pasada)+'ms)');
 return {ok:true,url:st.url,headers:{},detalle:'y2down '+st.detalle,ext:st.ext};
 }
 }catch(e){
@@ -1033,7 +1077,9 @@ let errorCapa1=null;
 const resolverSaveTubeYtmp=async(vid)=>{
 if(!saveTube)throw new Error('savetube modulo no disponible: '+(saveTubeLoadError&&saveTubeLoadError.message||''));
 const st=await saveTube.resolverSaveTube({videoId:vid,kind:isAudio?'audio':'video',calidad:qualityParam,timeoutMs:10000});
-console.log('[ytmp]['+vid+'] savetube gano ('+st.detalle+')');
+const contenidoSt=await sondearContenidoMedia(st.url);
+if(!contenidoSt.ok)throw new Error('savetube contenido invalido: '+contenidoSt.razon);
+console.log('[ytmp]['+vid+'] savetube gano ('+st.detalle+' contenido OK)');
 return {url:st.url,headers:st.headers,fuente:'savetube',proxy_dl:false,quality:st.calidad,detalle:st.detalle,basic_info:{title:st.titulo||'',duration:st.duracion||0,author:''},thumbnail:st.thumbnail||''};
 };
 // Tercer competidor: y2down (PoW de p.savenow.to, CDN propio, sin googlevideo).
@@ -1042,7 +1088,9 @@ return {url:st.url,headers:st.headers,fuente:'savetube',proxy_dl:false,quality:s
 const resolverY2DownYtmp=async(vid)=>{
 if(!y2down)throw new Error('y2down modulo no disponible: '+(y2downLoadError&&y2downLoadError.message||''));
 const st=await y2down.resolverY2Down({videoId:vid,kind:isAudio?'audio':'video',calidad:qualityParam,timeoutMs:20000});
-console.log('[ytmp]['+vid+'] y2down gano ('+st.detalle+')');
+const contenidoY2=await sondearContenidoMedia(st.url);
+if(!contenidoY2.ok)throw new Error('y2down contenido invalido: '+contenidoY2.razon);
+console.log('[ytmp]['+vid+'] y2down gano ('+st.detalle+' contenido OK)');
 return {url:st.url,headers:st.headers,fuente:'y2down',proxy_dl:false,quality:st.calidad,detalle:st.detalle,basic_info:{title:st.titulo||'',duration:st.duracion||0,author:''},thumbnail:st.thumbnail||''};
 };
 if(!saltarCapa1){
