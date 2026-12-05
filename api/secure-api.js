@@ -1843,6 +1843,110 @@ async function fetchYoutubeMedia(videoId, type, quality, parentSignal, options =
   }
 }
 
+// ============================================================================
+// Lista COMPLETA de formatos con URL directa (mux de /dl, fix MP4 truncados):
+// UNA sola resolucion devuelve TODOS los streams (video-only por altura,
+// audio puro y progresivos) para muxear la escalera de alturas sin volver a
+// invocar a YouTube por cada peldano. Evidencia en produccion: re-resolver por
+// altura quemaba ~38s (4 clientes x presupuesto propio) antes del primer
+// download y mataba el presupuesto antes de llegar a 480/360p -> 502.
+// Prefiere lotes con PO token: los URLs de video sin pot responden 403 en
+// googlevideo (audio pasa, video no; verificado en vivo).
+// ============================================================================
+async function fetchYoutubeFormatos(videoId, opciones = {}) {
+  const videoIdLimpio = String(videoId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoIdLimpio)) {
+    throw apiError(400, `No se pudo resolver un videoId valido (se obtuvo: "${videoIdLimpio.slice(0, 60) || 'vacio'}").`, {
+      code: 'YOUTUBE_VIDEO_ID_INVALID',
+    });
+  }
+  const presupuesto = Math.max(5000, Number(opciones.presupuestoMs) || 20000);
+  const inicioMs = Date.now();
+  const youtube = opciones.youtube || (await getYoutubeInstance(opciones.cookie !== false));
+  const diagnostico = [];
+  let duracion = 0;
+  // El minteo del PO token corre EN PARALELO desde el inicio: para video es
+  // casi siempre necesario y asi no se espera al final de la escalada.
+  const minterEnMarcha = (async () => {
+    try { return await acquireYoutubePoMinter(youtube); } catch { return null; }
+  })();
+  const recogerCliente = async (cliente, poToken) => {
+    try {
+      const playerData = await youtube.getBasicInfo(videoIdLimpio, poToken ? { client: cliente, po_token: poToken } : { client: cliente });
+      if (!duracion && Number(playerData.basic_info?.duration) > 0) duracion = Number(playerData.basic_info.duration);
+      const crudos = [
+        ...(playerData.streaming_data?.formats || []),
+        ...(playerData.streaming_data?.adaptive_formats || []),
+      ];
+      const conUrl = crudos.filter((f) => f && typeof f.url === 'string' && /^https?:/.test(f.url));
+      diagnostico.push({ cliente, po_token: !!poToken, playability: playerData.playability_status?.status || 'UNKNOWN', formatos: conUrl.length });
+      return conUrl;
+    } catch (error) {
+      diagnostico.push({ cliente, po_token: !!poToken, ok: false, error: String(error?.message || error).slice(0, 100) });
+      return [];
+    }
+  };
+  const clasificar = (lista) => {
+    const esVideo = (f) => String(f.mime_type || '').startsWith('video/');
+    const mapear = (f) => ({ url: f.url, itag: f.itag ?? null, height: f.height || 0, bitrate: f.bitrate || 0, mime: String(f.mime_type || '') });
+    const videoOnly = lista.filter((f) => esVideo(f) && !f.has_audio && (f.height || 0) > 0).map(mapear)
+      .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
+    const progresivos = lista.filter((f) => esVideo(f) && f.has_audio && (f.height || 0) > 0).map(mapear)
+      .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
+    const audioOnly = lista.filter((f) => String(f.mime_type || '').startsWith('audio/')).map(mapear)
+      .sort((a, b) => b.bitrate - a.bitrate);
+    return { videoOnly, progresivos, audioOnly };
+  };
+  // Puntaje del lote: video-only es lo critico para el mux; un lote con PO
+  // token vale mas (sus URLs de video realmente descargan).
+  const puntaje = (lote) => (lote.videoOnly.length > 0 ? 100 : 0) + (lote.conPo ? 50 : 0) + (lote.audioOnly.length > 0 ? 10 : 0) + Math.min(20, lote.videoOnly.length);
+  let mejor = null;
+  const evaluar = (lista, conPo) => {
+    const lote = { ...clasificar(lista), conPo };
+    if (!mejor || puntaje(lote) > puntaje(mejor)) mejor = lote;
+  };
+  const clientes = ['TV_EMBEDDED', 'WEB_EMBEDDED', 'IOS', 'ANDROID_VR', 'WEB', 'MWEB'];
+  // Ola 1: clientes sin PO (la mayoria responde en ~1s); corta apenas un lote
+  // trae video-only Y audio.
+  for (const cliente of clientes.slice(0, 4)) {
+    if (Date.now() - inicioMs > presupuesto - 6000) break;
+    const lista = await recogerCliente(cliente);
+    if (lista.length) {
+      evaluar(lista, false);
+      if (mejor.videoOnly.length && mejor.audioOnly.length) break;
+    }
+  }
+  // Ola 2 con PO token: los URLs de video cobran vida con pot. Corre aunque la
+  // ola 1 haya traido video-only (sin pot suelen ser 403 al descargar).
+  if (Date.now() - inicioMs < presupuesto - 5000 && (!mejor || !mejor.conPo)) {
+    try {
+      const minterData = await minterEnMarcha;
+      if (minterData) {
+        const token = await minterData.minter.mintAsWebsafeString(videoIdLimpio);
+        for (const cliente of clientes.slice(0, 4)) {
+          if (Date.now() - inicioMs > presupuesto - 3000) break;
+          const lista = await recogerCliente(cliente, token);
+          if (lista.length) {
+            evaluar(lista, true);
+            if (mejor.conPo && mejor.videoOnly.length && mejor.audioOnly.length) break;
+          }
+        }
+      } else {
+        diagnostico.push({ cliente: 'PO_TOKEN', ok: false, error: 'minter no disponible' });
+      }
+    } catch (poError) {
+      diagnostico.push({ cliente: 'PO_TOKEN', ok: false, error: String(poError?.message || poError).slice(0, 100) });
+    }
+  }
+  if (!mejor || (!mejor.videoOnly.length && !mejor.progresivos.length && !mejor.audioOnly.length)) {
+    const fallo = apiError(502, 'Ningun cliente de YouTube entrego formatos con URL directa.', { code: 'YOUTUBE_UPSTREAM_FAILED' });
+    fallo.detalles = diagnostico;
+    fallo.reintentar = true;
+    throw fallo;
+  }
+  return { ok: true, duracion, ...mejor, diagnostico };
+}
+
 function validTikTokUrl(input) {
   let url;
   try {
@@ -2341,6 +2445,7 @@ module.exports = {
   extraerVisitorData,
   escaleraCalidades,
   fetchYoutubeMedia,
+  fetchYoutubeFormatos,
   buscarVideoYoutube,
   fetchYoutubeWatchPageMedia,
   selectYoutubeMediaFormat,

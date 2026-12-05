@@ -376,6 +376,24 @@ try{if(nodeFs.statSync(entrada.archivo).size===entrada.peso)return entrada;}catc
 muxArchivoCache.delete(clave);
 return null;
 }
+// Cache de LISTAS DE FORMATOS por videoId (TTL 3 min, max 4): UNA resolucion
+// de fetchYoutubeFormatos sirve para TODA la escalera de alturas y el fallback
+// progresivo del mismo pedido (y para reintentos cortos del mismo video). El
+// mux nunca re-invoca a YouTube por peldano: solo descarga y combina.
+const dlFormatosCache=new Map();
+const FORMATOS_TTL=3*60*1000;
+function guardarFormatosCache(vid,formatos){
+try{
+while(dlFormatosCache.size>=4){dlFormatosCache.delete(dlFormatosCache.keys().next().value);}
+dlFormatosCache.set(vid,{formatos,expiresAt:Date.now()+FORMATOS_TTL});
+}catch(e){}
+}
+function buscarFormatosCache(vid){
+const entrada=dlFormatosCache.get(vid);
+if(!entrada)return null;
+if(entrada.expiresAt<=Date.now()){dlFormatosCache.delete(vid);return null;}
+return entrada.formatos;
+}
 // Duracion real para /ytmp4 cuando el extractor ganador no la trae (savetube
 // y y2down devuelven 0 y el bot mostraba duracion 0): scrape liviano de la
 // pagina watch leyendo lengthSeconds del ytInitialPlayerResponse, cache 1h.
@@ -384,10 +402,18 @@ async function obtenerDuracionYoutube(videoId){
 const cacheada=duracionYoutubeCache.get(videoId);
 if(cacheada&&cacheada.expiresAt>Date.now())return cacheada.segundos;
 try{
-const r=await fetch('https://www.youtube.com/watch?v='+videoId+'&hl=es',{headers:{'User-Agent':BROWSER_UA,'Accept-Language':'es-AR,es;q=0.9'},signal:AbortSignal.timeout(5000)});
+// SOCS/CONSENT: sin esas cookies el scrape desde datacenter recibe el muro de
+// consentimiento de YouTube (sin ytInitialPlayerResponse) y devolvia 0.
+const r=await fetch('https://www.youtube.com/watch?v='+videoId+'&hl=es',{headers:{'User-Agent':BROWSER_UA,'Accept-Language':'es-AR,es;q=0.9',Cookie:'SOCS=CAI; CONSENT=YES+cb.20210328-17-p0.en+FX+678'},signal:AbortSignal.timeout(6000)});
 const t=await r.text();
-const m=t.match(/"lengthSeconds":"(\d+)"/);
-const seg=m?Number(m[1]):0;
+const m=t.match(/"lengthSeconds":"(\d+)"/)||t.match(/"lengthSeconds": ?"?(\d+)/)||t.match(/"approxDurationMs":"(\d+)"/);
+const seg=m?(String(m[0]).includes('Ms')?Math.round(Number(m[1])/1000):Number(m[1])):0;
+if(!seg){
+// Fallback meta ISO-8601 (PT22M18S) del reproductor embebido.
+const iso=t.match(/itemprop="duration" content="([^"]+)"/)||t.match(/"duration":"(PT[^"]+)"/);
+const p=iso?/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/.exec(iso[1]):null;
+if(p){seg=(Number(p[1])||0)*3600+(Number(p[2])||0)*60+(Number(p[3])||0);}
+}
 if(seg>0)duracionYoutubeCache.set(videoId,{segundos:seg,expiresAt:Date.now()+60*60*1000});
 return seg;
 }catch(e){return 0;}
@@ -469,60 +495,49 @@ partes.forEach((p)=>{if(p)try{nodeFs.unlinkSync(p);}catch(e){}});
 return total;
 }
 
-// Combina video-only (altura pedida) + audio itag 140 con -c copy (sin
-// recodificar: rapido y sin backlash de calidad). Presupuesto arbitrario
-// para dejar lugar a la escalera si algo falla. Nunca deja procesos ni
-// temporales colgados (SIGKILL + rmSync).
-async function muxVideoCalidad(videoId,alturaPedido,presupuestoMs){
+// Combina video-only (altura EXACTA de la lista de formatos ya resuelta) +
+// audio puro con -c copy -movflags +faststart (sin recodificar: rapido y sin
+// backlash de calidad). NO vuelve a invocar a YouTube: todos los URLs salen de
+// la lista de fetchYoutubeFormatos (una sola resolucion por pedido). Rechazo
+// por TAMANO con el peso EXACTO (Range bytes=0-0) antes de bajar un byte, y
+// validacion de cajas MP4 al final. Nunca deja procesos ni temporales colgados.
+async function muxDesdeFormatos(altura,formatos,presupuestoMs){
 const bin=binFfmpeg();
 if(!bin)return {ok:false,razon:'ffmpeg no disponible'};
 const t0=Date.now();
+const videoSolo=(formatos.videoOnly||[]).find((v)=>v.height===altura);
+if(!videoSolo||!videoSolo.url)return {ok:false,razon:'sin stream de video '+altura+'p en la lista de formatos'};
+const audioPuro=(formatos.audioOnly||[])[0];
+if(!audioPuro||!audioPuro.url)return {ok:false,razon:'sin stream de audio en la lista de formatos'};
 const carpeta=nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(),'mux-'));
 const fVideo=nodePath.join(carpeta,'video.m4s');
-const fAudio=nodePath.join(carpeta,'audio.m4s');
+const fAudio=nodePath.join(carpeta,'audio.m4a');
 const fSalida=nodePath.join(carpeta,'salida.mp4');
 try{
-// El stream de video debe ser video-only PURO a la altura exacta pedida:
-// si el camino automatico resuelve un progresivo menor (o su URL no resolvio),
-// se reintenta con clientes puntuales; muxar un itag 18 entregaria 360p
-// disfrazado de 720p. Si nada entrega el stream correcto, se degrada.
-let videoSolo=null;
-for(const clienteMux of [undefined,'WEB','ANDROID_VR','IOS']){
-if(presupuestoMs-(Date.now()-t0)<6000)break;
-try{
-const m=await secureApi.fetchYoutubeMedia(videoId,'video',String(alturaPedido),null,{aceptarSoloVideo:true,presupuestoMs:Math.min(10000,presupuestoMs-(Date.now()-t0)),sinProxy:true,...(clienteMux?{client:clienteMux}:{})});
-if(m&&m.url&&m.soloVideo&&String(m.quality)===alturaPedido+'p'){videoSolo=m;break;}
-}catch(e){}
-}
-if(!videoSolo){borrarCarpetaTemp(carpeta);return {ok:false,razon:'sin stream de video '+alturaPedido+'p disponible'};}
-// Rechazo por TAMANO antes de bajar un solo byte: si el stream de esta altura
-// no entra en el presupuesto restante (googlevideo ~4MB/s desde Vercel), se
-// aborta YA y la escalera de alturas prueba una menor. Evidencia: intentar
-// 1080p en un video de 22min devoraba 40s y dejaba sin tiempo a 480/360p.
-const totalVideoTemprano=await totalStream(videoSolo.url);
-if(totalVideoTemprano>0){
-const estimadoSeg=Math.ceil((totalVideoTemprano+Math.max(5*1048576,Math.round(totalVideoTemprano/10)))/(4*1048576))+12;
-const restanteAhora=presupuestoMs-(Date.now()-t0);
-if(restanteAhora<estimadoSeg*1000){borrarCarpetaTemp(carpeta);return {ok:false,razon:alturaPedido+'p no entra en el presupuesto ('+Math.round(totalVideoTemprano/1048576)+'MB, necesito ~'+estimadoSeg+'s, quedan '+Math.round(restanteAhora/1000)+'s)'};}
-}
-const audioPuro=await secureApi.fetchYoutubeMedia(videoId,'audio','best',null,{presupuestoMs:Math.min(10000,Math.max(3000,presupuestoMs-(Date.now()-t0))),sinProxy:true});
-if(!audioPuro||!audioPuro.url){borrarCarpetaTemp(carpeta);return {ok:false,razon:'sin stream de audio disponible'};}
 const restante=()=>presupuestoMs-(Date.now()-t0);
-if(restante()<8000){borrarCarpetaTemp(carpeta);return {ok:false,razon:'sin presupuesto para descargar los streams'};}
-// Ambos streams bajan por rangos en paralelo (googlevideo estrangula los
-// single-streams desde datacenter, tambien los de audio). Sin tamano total
-// (respuesta sin 206) cae a single-stream con el mismo presupuesto.
+// Rechazo por TAMANO con el peso exacto de ambos streams (Range bytes=0-0):
+// si esta altura no entra en el presupuesto restante se salta YA y la
+// escalera prueba la altura menor (evidencia: intentar 1080p en un video de
+// 22min devoraba el presupuesto y dejaba sin tiempo a 480/360p).
 const totalVideo=await totalStream(videoSolo.url);
-if(totalVideo>0){
-await bajarADiscoRangos(videoSolo.url,totalVideo,fVideo,Math.floor(Math.min(27000,restante()-4000)));
-}else{
-await bajarADisco(videoSolo.url,fVideo,420*1048576,Math.floor(Math.min(27000,restante()-4000)));
-}
 const totalAudio=await totalStream(audioPuro.url);
-if(totalAudio>0){
-await bajarADiscoRangos(audioPuro.url,totalAudio,fAudio,Math.floor(Math.min(15000,restante()-4000)));
+const audioEstimado=totalAudio>0?totalAudio:Math.round((Number(formatos.duracion)||1320)*16000);
+if(totalVideo>0){
+const estimadoSeg=Math.ceil((totalVideo+audioEstimado)/(4*1048576))+10;
+if(restante()<estimadoSeg*1000){borrarCarpetaTemp(carpeta);return {ok:false,razon:altura+'p no entra en el presupuesto ('+Math.round((totalVideo+audioEstimado)/1048576)+'MB, necesito ~'+estimadoSeg+'s, quedan '+Math.round(restante()/1000)+'s)'};}
+}
+if(restante()<9000){borrarCarpetaTemp(carpeta);return {ok:false,razon:'sin presupuesto para descargar los streams'};}
+// Ambos streams bajan por rangos en paralelo (googlevideo estrangula los
+// single-streams desde datacenter). Sin tamano total cae a single-stream.
+if(totalVideo>0){
+await bajarADiscoRangos(videoSolo.url,totalVideo,fVideo,Math.floor(Math.min(27000,restante()-5000)));
 }else{
-await bajarADisco(audioPuro.url,fAudio,90*1048576,Math.floor(Math.min(15000,restante()-4000)));
+await bajarADisco(videoSolo.url,fVideo,420*1048576,Math.floor(Math.min(27000,restante()-5000)));
+}
+if(totalAudio>0){
+await bajarADiscoRangos(audioPuro.url,totalAudio,fAudio,Math.floor(Math.min(15000,restante()-5000)));
+}else{
+await bajarADisco(audioPuro.url,fAudio,90*1048576,Math.floor(Math.min(15000,restante()-5000)));
 }
 if(restante()<7000){borrarCarpetaTemp(carpeta);return {ok:false,razon:'sin presupuesto para combinar'};}
 const hijo=require('node:child_process').spawn(bin,['-y','-i',fVideo,'-i',fAudio,'-map','0:v:0','-map','1:a:0','-c','copy','-movflags','+faststart',fSalida],{stdio:['ignore','ignore','ignore']});
@@ -535,8 +550,8 @@ hijo.on('exit',(c)=>{clearTimeout(alarma);if(!termino){termino=true;resolvio(Num
 const peso=nodeFs.existsSync(fSalida)?nodeFs.statSync(fSalida).size:0;
 if(codigo!==0||peso<10240){borrarCarpetaTemp(carpeta);return {ok:false,razon:'ffmpeg '+codigo+' (peso '+peso+'B)'};}
 if(!mp4CierraEnEof(fSalida)){borrarCarpetaTemp(carpeta);return {ok:false,razon:'mp4 truncado o sin moov tras el mux'};}
-console.log('[dl][mux] '+alturaPedido+'p combinado: '+Math.round(peso/1048576)+'MB en '+Math.round((Date.now()-t0)/1000)+'s');
-return {ok:true,archivo:fSalida,carpeta,peso,calidad:alturaPedido+'p'};
+console.log('[dl][mux] '+altura+'p combinado: '+Math.round(peso/1048576)+'MB en '+Math.round((Date.now()-t0)/1000)+'s');
+return {ok:true,archivo:fSalida,carpeta,peso,calidad:altura+'p'};
 }catch(e){
 borrarCarpetaTemp(carpeta);
 return {ok:false,razon:String(e&&e.message||e).slice(0,100)};
@@ -1061,26 +1076,39 @@ return streamArchivoMux(req,res,sendJson,requestId,mux,true);
 };
 const intentarMuxLadder=async(vid)=>{
 if(!bin)return null;
-// Semilla: una sola resolucion barata (~3-8s) que dice la MAYOR altura
-// video-only que este video tiene de verdad; evita quemar el presupuesto
-// intentando alturas inexistentes (evidencia: 1080p inexistente devoro 40s
-// de clientes y mato la escalera sin llegar a 480/360p).
-let semilla=0;
+const tLadder=Date.now();
+// UNA resolucion para TODA la escalera: fetchYoutubeFormatos devuelve la lista
+// completa de streams (video-only por altura, audio puro, progresivos) y se
+// cachea 3 min. Antes se re-resolia por peldano (4 clientes x presupuesto por
+// intento = ~38s solo en 1080p) y el presupuesto moria antes de 480/360p.
+let formatos=buscarFormatosCache(vid);
+if(!formatos){
 try{
-const mSeed=await secureApi.fetchYoutubeMedia(vid,'video',calidadPedido,null,{aceptarSoloVideo:true,presupuestoMs:12000,sinProxy:true});
-if(mSeed&&mSeed.url&&mSeed.soloVideo&&mSeed.quality)semilla=Number(String(mSeed.quality).replace(/[^0-9]/g,''))||0;
-}catch(e){}
-const hPedida=/^(?:480|720|1080|1440|2160)p$/.test(calidadPedido)?Number(calidadPedido.slice(0,-1)):0;
-let alturas;
-if(semilla>0){
-const tope=hPedida?Math.min(hPedida,semilla):semilla;
-alturas=[...new Set([tope,480,360].filter(h=>h>0&&h<=tope))];
-}else{
-alturas=hPedida?[hPedida,...[720,480,360].filter(h=>h<hPedida)]:[1080,720,480,360];
+formatos=await secureApi.fetchYoutubeFormatos(vid,{presupuestoMs:Math.min(20000,Math.max(8000,dlDeadline-Date.now()-15000))});
+guardarFormatosCache(vid,formatos);
+const topeReal=((formatos.videoOnly||[])[0]||{}).height||0;
+intentos.push({capa:'formatos',objetivo:'lista completa',resultado:((formatos.videoOnly||[]).length)+' video-only (max '+topeReal+'p), '+(formatos.progresivos||[]).length+' progresivos, '+(formatos.audioOnly||[]).length+' audio'+(formatos.conPo?', con PO token':', sin PO token'),ms:Date.now()-tInicioDl});
+}catch(e){
+const det=Array.isArray(e&&e.detalles)?e.detalles.map((d)=>String(d.cliente)+':'+String(d.razon||d.error||'ok').slice(0,40)).slice(0,5).join(', '):'';
+intentos.push({capa:'formatos',objetivo:'lista completa',resultado:'fallo: '+String(e&&e.message||e).slice(0,110)+(det?' ['+det+']':''),ms:Date.now()-tInicioDl});
+return null;
+}
+}
+// Alturas que EXISTEN de verdad (la lista manda; nunca se intenta una altura
+// que el video no tiene: era el gasto muerto original). La pedida primero,
+// luego degradacion real hacia abajo.
+const hPedida=/^(?:144|240|360|480|720|1080|1440|2160)p$/.test(calidadPedido)?Number(calidadPedido.slice(0,-1)):0;
+const disponibles=[...new Set((formatos.videoOnly||[]).map((v)=>v.height))].sort((a,b)=>b-a);
+const alturas=(hPedida>0?disponibles.filter((h)=>h<=hPedida):disponibles);
+if(!alturas.length&&!hPedida){
+// sin video-only y sin altura pedida: no hay mux posible para este video
+intentos.push({capa:'mux',objetivo:'escalera',resultado:'el video no tiene streams video-only (solo progresivos)',ms:Date.now()-tInicioDl});
+return null;
 }
 for(const h of alturas){
-if(Date.now()>dlDeadline-17000)break;
-const m=await muxVideoCalidad(vid,h,Math.max(8000,dlDeadline-Date.now()-6000));
+// umbral realista: sin ~14s restantes no entra ni un 360p completo
+if(Date.now()>dlDeadline-14000)break;
+const m=await muxDesdeFormatos(h,formatos,Math.max(8000,dlDeadline-Date.now()-4000));
 intentos.push({capa:'mux',objetivo:h+'p',resultado:m&&m.ok?('ok '+Math.round(m.peso/1048576)+'MB validado'):(m?m.razon:'sin ffmpeg'),ms:Date.now()-tInicioDl});
 if(m&&m.ok)return m;
 }
@@ -1088,29 +1116,49 @@ return null;
 };
 const bajarProgresivoValidado=async(vid)=>{
 if(!bin)return null;
-let salidaProg=null;
-try{salidaProg=await correrCascada('18',true);}catch(e){}
-if(!salidaProg||!salidaProg.url)return null;
-// savenow (y2down) sirve a ~0.3MB/s: una bajada parcial nunca cierra cajas;
-// descartarlo YA para no quemar el presupuesto del fallback progresivo.
-if(/savenow\.to$/.test(new URL(salidaProg.url).host)){
+// Fuente principal: el progresivo de la lista ya resuelta (itag 18 u otro
+// con audio). La cascada ('18') queda como segunda chance, y el link savenow
+// (y2down, ~0.3MB/s) se descarta SIEMPRE: una bajada parcial nunca cierra
+// cajas y seria un truncado disfrazado de exito.
+let urlProg=null;
+const formatos=buscarFormatosCache(vid);
+if(formatos&&Array.isArray(formatos.progresivos)&&formatos.progresivos.length){
+const p18=formatos.progresivos.find((p)=>String(p.itag)==='18')||formatos.progresivos[0];
+urlProg=p18.url;
+}
+if(!urlProg){
+try{
+const salidaProg=await correrCascada('18',true);
+if(salidaProg&&salidaProg.url)urlProg=salidaProg.url;
+}catch(e){}
+}
+if(!urlProg)return null;
+if(/savenow\.to$/.test((()=>{try{return new URL(urlProg).host;}catch(e){return '';}})())){
 console.log('[dl][progresivo] link savenow descartado (0.3MB/s, truncaria el archivo)');
 return null;
 }
 const carpeta=nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(),'mux-'));
 const fProg=nodePath.join(carpeta,'progresivo.mp4');
 try{
-const total=await totalStream(salidaProg.url);
+const total=await totalStream(urlProg);
 const presupuestoBaja=Math.max(6000,dlDeadline-Date.now()-7000);
-if(total>0){await bajarADiscoRangos(salidaProg.url,total,fProg,presupuestoBaja);}
-else{await bajarADisco(salidaProg.url,fProg,300*1048576,presupuestoBaja);}
+if(total>0){
+// si el progresivo completo no entra en el presupuesto, no empezar: un
+// intento a medias seria exactamente el truncado que este fix elimina.
+const estimadoSeg=Math.ceil(total/(4*1048576))+8;
+if(estimadoSeg*1000>presupuestoBaja){console.log('[dl][progresivo] '+Math.round(total/1048576)+'MB no entra en el presupuesto ('+Math.round(presupuestoBaja/1000)+'s)');borrarCarpetaTemp(carpeta);return null;}
+await bajarADiscoRangos(urlProg,total,fProg,presupuestoBaja);
+}else{
+await bajarADisco(urlProg,fProg,300*1048576,presupuestoBaja);
+}
 let fFinal=fProg;
 if(nodeFs.existsSync(fFinal)&&nodeFs.statSync(fFinal).size>=10240&&!mp4CierraEnEof(fFinal)){
 // El progresivo no cierra (stream cortado): remux faststart reconstruye
 // las cajas; si el remux tampoco cierra, se descarta.
 const fArreglado=nodePath.join(carpeta,'arreglado.mp4');
+const binF=bin;
 const codigo=await new Promise((resolvio)=>{
-const hijo=require('node:child_process').spawn(bin,['-y','-i',fProg,'-c','copy','-movflags','+faststart',fArreglado],{stdio:['ignore','ignore','ignore']});
+const hijo=require('node:child_process').spawn(binF,['-y','-i',fProg,'-c','copy','-movflags','+faststart',fArreglado],{stdio:['ignore','ignore','ignore']});
 const alarma=setTimeout(()=>{try{hijo.kill('SIGKILL');}catch(e){}},20000);
 hijo.on('error',()=>{clearTimeout(alarma);resolvio(-1);});
 hijo.on('exit',(c)=>{clearTimeout(alarma);resolvio(Number(c===null?-1:c));});
@@ -1417,7 +1465,7 @@ const claveReq=parsedUrl.searchParams.get('key')||(Array.isArray(req.headers['x-
 // con 942 bytes de HTML publicitario verificado en vivo) y ademas expira en
 // minutos. Con el wrapper, /dl re-resuelve server-side y streamea bytes
 // reales; la quality pedida viaja para que /dl mantenga la calidad (mux).
-const calidadWrapper=(!isAudio&&qualityParam&&/^(?:480|720|1080|1440|2160)p$/.test(String(qualityParam)))?'&quality='+encodeURIComponent(String(qualityParam)):'';
+const calidadWrapper=(!isAudio&&qualityParam&&/^(?:144|240|360|480|720|1080|1440|2160)p$/.test(String(qualityParam)))?'&quality='+encodeURIComponent(String(qualityParam)):'';
 return proto+'://'+hostCab+'/dl?query='+encodeURIComponent(videoId)+'&kind='+encodeURIComponent(isAudio?'audio':'video')+calidadWrapper+'&key='+encodeURIComponent(String(claveReq||''));
 }
 }
@@ -1473,7 +1521,7 @@ if(pathname==='/gacha/tirar'){
 return require('../lib/gacha-tirar')(req,res);
 }
 if(pathname==='/status'){
-return sendJson(200,{ok:true,servicio:'ZETA-CORE API',secureApi_cargada:!secureApiLoadError,secureApi_error:secureApiLoadError?String(secureApiLoadError&&secureApiLoadError.message||secureApiLoadError).slice(0,300):undefined,youtube_cookie_configurada:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie),youtube_cookie_vigente:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie)&&secureApi.cookieManualVigente()!==false,youtube_visitor_data_configurada:!!(process.env.YOUTUBE_VISITOR_DATA||process.env.youtube_visitor_data),precalentamiento:(secureApi.estadoPrecalentamiento&&typeof secureApi.estadoPrecalentamiento==='function')?secureApi.estadoPrecalentamiento():null,sesion_anonima:(secureApi.estadoSesionAnonima?typeof secureApi.estadoSesionAnonima==='function'?secureApi.estadoSesionAnonima():{activa:false}:{activa:false}),dl_key_configurada:!!(process.env.DL_KEY||process.env.dl_key),capas_activas:['scraping_directo','potoken_botguard','savetube','y2down'],build:'validacion-contenido-1',configuracion_dueno:'no requerida: la API auto-gestiona su sesion anonima y su PO token BotGuard en memoria',admin_password_configurada:!!(process.env.ADMIN_PASSWORD||process.env.admin_password),endpoints:['/ytmp4','/ytmp3','/ytsearch','/tiktok','/ttsearch','/xvideo','/instagram','/facebook','/dl','/status']});
+return sendJson(200,{ok:true,servicio:'ZETA-CORE API',secureApi_cargada:!secureApiLoadError,secureApi_error:secureApiLoadError?String(secureApiLoadError&&secureApiLoadError.message||secureApiLoadError).slice(0,300):undefined,youtube_cookie_configurada:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie),youtube_cookie_vigente:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie)&&secureApi.cookieManualVigente()!==false,youtube_visitor_data_configurada:!!(process.env.YOUTUBE_VISITOR_DATA||process.env.youtube_visitor_data),precalentamiento:(secureApi.estadoPrecalentamiento&&typeof secureApi.estadoPrecalentamiento==='function')?secureApi.estadoPrecalentamiento():null,sesion_anonima:(secureApi.estadoSesionAnonima?typeof secureApi.estadoSesionAnonima==='function'?secureApi.estadoSesionAnonima():{activa:false}:{activa:false}),dl_key_configurada:!!(process.env.DL_KEY||process.env.dl_key),capas_activas:['scraping_directo','potoken_botguard','savetube','y2down'],build:'formatos-unicos-1',configuracion_dueno:'no requerida: la API auto-gestiona su sesion anonima y su PO token BotGuard en memoria',admin_password_configurada:!!(process.env.ADMIN_PASSWORD||process.env.admin_password),endpoints:['/ytmp4','/ytmp3','/ytsearch','/tiktok','/ttsearch','/xvideo','/instagram','/facebook','/dl','/status']});
 }
 return sendJson(404,{ok:false,message:'Ruta no encontrada: '+pathname});
 }catch(error){
