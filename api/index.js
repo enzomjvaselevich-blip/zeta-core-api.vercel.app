@@ -1214,12 +1214,18 @@ try{
 // de navegador y reintenta): googlevideo, que ata la URL a la IP que la
 // resolvio, y las instancias publicas (proxy_dl), que devuelven 403 a
 // cualquier UA que no sea de navegador (axios/python/undici incluidos).
-if(typeof media.url==='string'&&(media.proxy_dl===true||/googlevideo\.com/.test(new URL(media.url).host))){
+if(typeof media.url==='string'&&(media.proxy_dl===true||/googlevideo\.com/.test(new URL(media.url).host)||/savenow\.to$/.test(new URL(media.url).host))){
 const hostCab=(req.headers&&typeof req.headers.host==='string')?req.headers.host.trim():'';
 if(hostCab&&!hostCab.includes(' ')){
 const proto=(req.headers['x-forwarded-proto']||'').toString().split(',')[0].trim()==='http'?'http':'https';
 const claveReq=parsedUrl.searchParams.get('key')||(Array.isArray(req.headers['x-api-key'])?req.headers['x-api-key'][0]:req.headers['x-api-key'])||'';
-return proto+'://'+hostCab+'/dl?query='+encodeURIComponent(videoId)+'&kind='+encodeURIComponent(isAudio?'audio':'video')+'&key='+encodeURIComponent(String(claveReq||''));
+// savenow (y2down) tambien pasa por el wrapper: su download_url solo sirve
+// el archivo real a la IP que lo genero (a cualquier otra IP responde 200
+// con 942 bytes de HTML publicitario verificado en vivo) y ademas expira en
+// minutos. Con el wrapper, /dl re-resuelve server-side y streamea bytes
+// reales; la quality pedida viaja para que /dl mantenga la calidad (mux).
+const calidadWrapper=(!isAudio&&qualityParam&&/^(?:480|720|1080|1440|2160)p$/.test(String(qualityParam)))?'&quality='+encodeURIComponent(String(qualityParam)):'';
+return proto+'://'+hostCab+'/dl?query='+encodeURIComponent(videoId)+'&kind='+encodeURIComponent(isAudio?'audio':'video')+calidadWrapper+'&key='+encodeURIComponent(String(claveReq||''));
 }
 }
 }catch(e){console.log("[ytmp] wrapper descarga_directa fallo: "+String(e&&e.message||e).slice(0,120));}
