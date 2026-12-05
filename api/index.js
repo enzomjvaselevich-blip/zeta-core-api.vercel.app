@@ -490,11 +490,21 @@ let videoSolo=null;
 for(const clienteMux of [undefined,'WEB','ANDROID_VR','IOS']){
 if(presupuestoMs-(Date.now()-t0)<6000)break;
 try{
-const m=await secureApi.fetchYoutubeMedia(videoId,'video',String(alturaPedido),null,{aceptarSoloVideo:true,presupuestoMs:Math.min(14000,presupuestoMs-(Date.now()-t0)),sinProxy:true,...(clienteMux?{client:clienteMux}:{})});
+const m=await secureApi.fetchYoutubeMedia(videoId,'video',String(alturaPedido),null,{aceptarSoloVideo:true,presupuestoMs:Math.min(10000,presupuestoMs-(Date.now()-t0)),sinProxy:true,...(clienteMux?{client:clienteMux}:{})});
 if(m&&m.url&&m.soloVideo&&String(m.quality)===alturaPedido+'p'){videoSolo=m;break;}
 }catch(e){}
 }
 if(!videoSolo){borrarCarpetaTemp(carpeta);return {ok:false,razon:'sin stream de video '+alturaPedido+'p disponible'};}
+// Rechazo por TAMANO antes de bajar un solo byte: si el stream de esta altura
+// no entra en el presupuesto restante (googlevideo ~4MB/s desde Vercel), se
+// aborta YA y la escalera de alturas prueba una menor. Evidencia: intentar
+// 1080p en un video de 22min devoraba 40s y dejaba sin tiempo a 480/360p.
+const totalVideoTemprano=await totalStream(videoSolo.url);
+if(totalVideoTemprano>0){
+const estimadoSeg=Math.ceil((totalVideoTemprano+Math.max(5*1048576,Math.round(totalVideoTemprano/10)))/(4*1048576))+12;
+const restanteAhora=presupuestoMs-(Date.now()-t0);
+if(restanteAhora<estimadoSeg*1000){borrarCarpetaTemp(carpeta);return {ok:false,razon:alturaPedido+'p no entra en el presupuesto ('+Math.round(totalVideoTemprano/1048576)+'MB, necesito ~'+estimadoSeg+'s, quedan '+Math.round(restanteAhora/1000)+'s)'};}
+}
 const audioPuro=await secureApi.fetchYoutubeMedia(videoId,'audio','best',null,{presupuestoMs:Math.min(10000,Math.max(3000,presupuestoMs-(Date.now()-t0))),sinProxy:true});
 if(!audioPuro||!audioPuro.url){borrarCarpetaTemp(carpeta);return {ok:false,razon:'sin stream de audio disponible'};}
 const restante=()=>presupuestoMs-(Date.now()-t0);
@@ -1051,8 +1061,23 @@ return streamArchivoMux(req,res,sendJson,requestId,mux,true);
 };
 const intentarMuxLadder=async(vid)=>{
 if(!bin)return null;
+// Semilla: una sola resolucion barata (~3-8s) que dice la MAYOR altura
+// video-only que este video tiene de verdad; evita quemar el presupuesto
+// intentando alturas inexistentes (evidencia: 1080p inexistente devoro 40s
+// de clientes y mato la escalera sin llegar a 480/360p).
+let semilla=0;
+try{
+const mSeed=await secureApi.fetchYoutubeMedia(vid,'video',calidadPedido,null,{aceptarSoloVideo:true,presupuestoMs:12000,sinProxy:true});
+if(mSeed&&mSeed.url&&mSeed.soloVideo&&mSeed.quality)semilla=Number(String(mSeed.quality).replace(/[^0-9]/g,''))||0;
+}catch(e){}
 const hPedida=/^(?:480|720|1080|1440|2160)p$/.test(calidadPedido)?Number(calidadPedido.slice(0,-1)):0;
-const alturas=hPedida?[hPedida,...[720,480,360].filter(h=>h<hPedida)]:[1080,720,480,360];
+let alturas;
+if(semilla>0){
+const tope=hPedida?Math.min(hPedida,semilla):semilla;
+alturas=[...new Set([tope,480,360].filter(h=>h>0&&h<=tope))];
+}else{
+alturas=hPedida?[hPedida,...[720,480,360].filter(h=>h<hPedida)]:[1080,720,480,360];
+}
 for(const h of alturas){
 if(Date.now()>dlDeadline-17000)break;
 const m=await muxVideoCalidad(vid,h,Math.max(8000,dlDeadline-Date.now()-6000));
@@ -1066,6 +1091,12 @@ if(!bin)return null;
 let salidaProg=null;
 try{salidaProg=await correrCascada('18',true);}catch(e){}
 if(!salidaProg||!salidaProg.url)return null;
+// savenow (y2down) sirve a ~0.3MB/s: una bajada parcial nunca cierra cajas;
+// descartarlo YA para no quemar el presupuesto del fallback progresivo.
+if(/savenow\.to$/.test(new URL(salidaProg.url).host)){
+console.log('[dl][progresivo] link savenow descartado (0.3MB/s, truncaria el archivo)');
+return null;
+}
 const carpeta=nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(),'mux-'));
 const fProg=nodePath.join(carpeta,'progresivo.mp4');
 try{
