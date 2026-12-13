@@ -27,6 +27,15 @@ y2down=require('../lib/y2down');
 }catch(e){
 y2downLoadError=e;
 }
+// Proveedores publicos de scraping (Piped + Invidious): capa de respaldo SIN
+// cookies ni API keys para cuando YouTube bloquea la IP del hosting.
+let proveedores=null;
+let proveedoresLoadError=null;
+try{
+proveedores=require('../lib/proveedores');
+}catch(e){
+proveedoresLoadError=e;
+}
 let adminApi=null;
 let adminApiLoadError=null;
 try{
@@ -1112,8 +1121,24 @@ const topeReal=((formatos.videoOnly||[])[0]||{}).height||0;
 intentos.push({capa:'formatos',objetivo:'lista completa',resultado:((formatos.videoOnly||[]).length)+' video-only (max '+topeReal+'p), '+(formatos.progresivos||[]).length+' progresivos, '+(formatos.audioOnly||[]).length+' audio'+(formatos.conPo?', con PO token':', sin PO token'),ms:Date.now()-tInicioDl});
 }catch(e){
 const det=Array.isArray(e&&e.detalles)?e.detalles.map((d)=>String(d.cliente)+':'+String(d.razon||d.error||'ok').slice(0,40)).slice(0,5).join(', '):'';
+// Respaldo CERO configuracion: proveedores publicos de scraping (Piped +
+// Invidious). Sus URLs viajan por el proxy de la instancia, NO estan amarradas
+// a la IP del hosting y no exigen PO token: cuando YouTube bloquea la IP, el
+// mux sigue vivo (para esto no hacen falta cookies ni claves de nadie).
+let loteProveedores=null;
+if(proveedores){
+try{
+loteProveedores=await proveedores.resolverFormatosProveedores(vid,{presupuestoMs:Math.min(20000,Math.max(8000,dlDeadline-Date.now()-12000))});
+}catch(pe){}
+}
+if(loteProveedores){
+formatos=loteProveedores;
+guardarFormatosCache(vid,formatos);
+intentos.push({capa:'proveedores',objetivo:String(formatos.fuente||'piped'),resultado:'ok: '+((formatos.videoOnly||[]).length)+' video-only (max '+(((formatos.videoOnly||[])[0]||{}).height||0)+'p), '+(formatos.progresivos||[]).length+' progresivos, '+(formatos.audioOnly||[]).length+' audio',ms:Date.now()-tInicioDl});
+}else{
 intentos.push({capa:'formatos',objetivo:'lista completa',resultado:'fallo: '+String(e&&e.message||e).slice(0,110)+(det?' ['+det+']':''),ms:Date.now()-tInicioDl});
 return null;
+}
 }
 }
 // Alturas que EXISTEN de verdad (la lista manda; nunca se intenta una altura
@@ -1147,6 +1172,17 @@ const formatos=buscarFormatosCache(vid);
 if(formatos&&Array.isArray(formatos.progresivos)&&formatos.progresivos.length){
 const p18=formatos.progresivos.find((p)=>String(p.itag)==='18')||formatos.progresivos[0];
 urlProg=p18.url;
+}
+if(!urlProg&&proveedores){
+// Proveedores publicos antes de quemar el presupuesto en la cascada completa:
+// Piped entrega progresivos proxeados que no dependen de la IP del hosting.
+try{
+const lotePr=await proveedores.resolverFormatosProveedores(vid,{presupuestoMs:15000});
+if(lotePr&&Array.isArray(lotePr.progresivos)&&lotePr.progresivos.length){
+urlProg=lotePr.progresivos[0].url;
+guardarFormatosCache(vid,lotePr);
+}
+}catch(e){}
 }
 if(!urlProg){
 try{
@@ -1374,6 +1410,21 @@ return {url:st.url,headers:st.headers,fuente:'savetube',proxy_dl:false,quality:s
 // Tercer competidor: y2down (PoW de p.savenow.to, CDN propio, sin googlevideo).
 // Mas lento (conversion 4-20s) pero varia frente a savetube cuando su backend
 // marca videos como no disponibles. AbortController de 20s.
+// Cuarto competidor: proveedores publicos de scraping (Piped -> Invidious).
+// Sin cookies ni API keys; URLs proxeadas por la instancia (no amarradas a la
+// IP del hosting), ideales para descarga_directa del bot. Audio: mejor pista
+// m4a; video: progresivo completo (itag 18) que reproduce directo.
+const resolverProveedoresYtmp=async(vid)=>{
+if(!proveedores)throw new Error('proveedores modulo no disponible: '+(proveedoresLoadError&&proveedoresLoadError.message||''));
+const lotePv=await proveedores.resolverFormatosProveedores(vid,{presupuestoMs:18000});
+if(!lotePv)throw new Error('proveedores sin respuesta util');
+const elegidoPv=isAudio?((lotePv.audioOnly||[])[0]):((lotePv.progresivos||[])[0]||(lotePv.videoOnly||[])[0]);
+if(!elegidoPv||!elegidoPv.url)throw new Error('proveedores sin stream util');
+const contenidoPv=await sondearContenidoMedia(elegidoPv.url);
+if(!contenidoPv.ok)throw new Error('proveedores contenido invalido: '+contenidoPv.razon);
+console.log('[ytmp]['+vid+'] proveedores gano ('+lotePv.fuente+' contenido OK)');
+return {url:elegidoPv.url,headers:{},fuente:lotePv.fuente,proxy_dl:false,quality:isAudio?'audio':((elegidoPv.height||360)+'p'),detalle:lotePv.fuente,basic_info:{title:lotePv.titulo||'',duration:lotePv.duracion||0,author:lotePv.canal||''},thumbnail:lotePv.miniatura||''};
+};
 const resolverY2DownYtmp=async(vid)=>{
 if(!y2down)throw new Error('y2down modulo no disponible: '+(y2downLoadError&&y2downLoadError.message||''));
 const st=await y2down.resolverY2Down({videoId:vid,kind:isAudio?'audio':'video',calidad:qualityParam,timeoutMs:20000});
@@ -1395,15 +1446,17 @@ const promesaSt=resolverSaveTubeYtmp(vid).catch((e)=>{errorSt=e;throw e;});
 promesaSt.catch(()=>{});
 const promesaY2=resolverY2DownYtmp(vid).catch((e)=>{errorY2=e;throw e;});
 promesaY2.catch(()=>{});
+const promesaPv=resolverProveedoresYtmp(vid).catch(()=>{});
+promesaPv.catch(()=>{});
 try{
-media=await Promise.any([promesaCapa1,promesaSt,promesaY2]);
+media=await Promise.any([promesaCapa1,promesaSt,promesaY2,promesaPv]);
 }catch(agregado){
 errorCapa1=errorCapa1||(errorSt||new Error('capa 1, savetube y y2down fallaron'));
 }
 console.log('[ytmp]['+vid+'] carrera capa1+savetube+y2down: '+(media&&media.url?'OK '+media.fuente:'todos fallaron')+' ('+(Date.now()-t0Ytmp)+'ms)');
 }else{
 try{
-media=await Promise.any([resolverSaveTubeYtmp(vid),resolverY2DownYtmp(vid)]);
+media=await Promise.any([resolverSaveTubeYtmp(vid),resolverY2DownYtmp(vid),resolverProveedoresYtmp(vid)]);
 }catch(e){errorCapa1=e;}
 }
 if(!media||!media.url){
@@ -1488,7 +1541,7 @@ canal:canalFinal,
 link,
 visitas:Number(basic.view_count)||searchMeta?.visitas||0,
 likes:Number(basic.like_count)||0,
-duracion_segundos:Number(basic.duration)||searchMeta?.duracion||(!isAudio?await obtenerDuracionYoutube(videoId):0),
+duracion_segundos:Number(basic.duration)||searchMeta?.duracion||(!isAudio?(await obtenerDuracionYoutube(videoId)||(proveedores?await proveedores.obtenerDuracionProveedores(videoId):0)):0),
 videoId:videoId,
 url_original:link,
 // Los URLs de googlevideo vienen amarrados a la IP que los resolvio
@@ -1569,7 +1622,7 @@ if(pathname==='/gacha/tirar'){
 return require('../lib/gacha-tirar')(req,res);
 }
 if(pathname==='/status'){
-return sendJson(200,{ok:true,servicio:'ZETA-CORE API',secureApi_cargada:!secureApiLoadError,secureApi_error:secureApiLoadError?String(secureApiLoadError&&secureApiLoadError.message||secureApiLoadError).slice(0,300):undefined,youtube_cookie_configurada:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie),youtube_cookie_vigente:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie)&&secureApi.cookieManualVigente()!==false,youtube_visitor_data_configurada:!!(process.env.YOUTUBE_VISITOR_DATA||process.env.youtube_visitor_data),precalentamiento:(secureApi.estadoPrecalentamiento&&typeof secureApi.estadoPrecalentamiento==='function')?secureApi.estadoPrecalentamiento():null,sesion_anonima:(secureApi.estadoSesionAnonima?typeof secureApi.estadoSesionAnonima==='function'?secureApi.estadoSesionAnonima():{activa:false}:{activa:false}),dl_key_configurada:!!(process.env.DL_KEY||process.env.dl_key),capas_activas:['scraping_directo','potoken_botguard','savetube','y2down'],build:'formatos-unicos-2',configuracion_dueno:'no requerida: la API auto-gestiona su sesion anonima y su PO token BotGuard en memoria',admin_password_configurada:!!(process.env.ADMIN_PASSWORD||process.env.admin_password),endpoints:['/ytmp4','/ytmp3','/ytsearch','/tiktok','/ttsearch','/xvideo','/instagram','/facebook','/dl','/status']});
+return sendJson(200,{ok:true,servicio:'ZETA-CORE API',secureApi_cargada:!secureApiLoadError,secureApi_error:secureApiLoadError?String(secureApiLoadError&&secureApiLoadError.message||secureApiLoadError).slice(0,300):undefined,youtube_cookie_configurada:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie),youtube_cookie_vigente:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie)&&secureApi.cookieManualVigente()!==false,youtube_visitor_data_configurada:!!(process.env.YOUTUBE_VISITOR_DATA||process.env.youtube_visitor_data),precalentamiento:(secureApi.estadoPrecalentamiento&&typeof secureApi.estadoPrecalentamiento==='function')?secureApi.estadoPrecalentamiento():null,sesion_anonima:(secureApi.estadoSesionAnonima?typeof secureApi.estadoSesionAnonima==='function'?secureApi.estadoSesionAnonima():{activa:false}:{activa:false}),dl_key_configurada:!!(process.env.DL_KEY||process.env.dl_key),capas_activas:['scraping_directo','potoken_botguard','savetube','y2down','proveedores_publicos'],build:'proveedores-1',configuracion_dueno:'no requerida: la API auto-gestiona su sesion anonima y su PO token BotGuard en memoria, y cae a proveedores publicos de scraping (Piped/Invidious) sin cookies ni claves',admin_password_configurada:!!(process.env.ADMIN_PASSWORD||process.env.admin_password),endpoints:['/ytmp4','/ytmp3','/ytsearch','/tiktok','/ttsearch','/xvideo','/instagram','/facebook','/dl','/status']});
 }
 return sendJson(404,{ok:false,message:'Ruta no encontrada: '+pathname});
 }catch(error){

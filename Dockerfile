@@ -12,6 +12,10 @@ RUN apt-get update \
 
 WORKDIR /app
 ENV NODE_ENV=production
+# El contenedor se AUTOCONFIGURA: sin el limite de 60s de Vercel el mux de
+# videos largos necesita su presupuesto completo (180s). Asi el dueno no tiene
+# que cargar ninguna variable de entorno en Render.
+ENV DL_TIEMPO_LIMITE_MS=180000
 
 # Dependencias primero (capa cacheable de Docker). No hay package-lock.json
 # (el repo usa pnpm-lock): npm resuelve los rangos de package.json.
