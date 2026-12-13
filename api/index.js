@@ -929,7 +929,10 @@ console.log('[dl] pasada calidad='+calidad+' con sesion anonima renovada');}catc
 const intentoCapa1=(async()=>{
 const conTimeout=(promesa,ms)=>Promise.race([promesa,new Promise((_,rechazar)=>setTimeout(()=>rechazar(new Error('timeout '+ms+'ms')),ms))]);
 try{
-const media=await conTimeout(secureApi.fetchYoutubeMedia(videoId,tipoMedia,calidad,null,{sinProxy:true,debug:debugDl}),20000);
+// Mismo criterio que msFormatos: en hostings con deadline de 180s la resolucion
+// de video (minter PO + 11 clientes + watch page) necesita mas de 20s.
+const msCapa1=dlDeadline>=120000?60000:20000;
+const media=await conTimeout(secureApi.fetchYoutubeMedia(videoId,tipoMedia,calidad,null,{sinProxy:true,debug:debugDl}),msCapa1);
 if(media&&media.url){
 let probeStatus=await probeMedia(media.url,dlHeadersBase);
 if(probeStatus!==200&&probeStatus!==206){
@@ -1115,12 +1118,19 @@ const tLadder=Date.now();
 let formatos=buscarFormatosCache(vid);
 if(!formatos){
 try{
-formatos=await secureApi.fetchYoutubeFormatos(vid,{presupuestoMs:Math.min(20000,Math.max(8000,dlDeadline-Date.now()-15000))});
+// Presupuesto de resolucion adaptado al hosting: en contenedores con presupuesto
+// de 180s (Render/Fly) la CPU es lenta y el minteo del PO token (jsdom+BotGuard)
+// puede tardar decenas de segundos; con 60s de presupuesto tiene chance real.
+// En Vercel (45s de deadline) se mantiene el tope de 20s de siempre.
+const msFormatos=dlDeadline>=120000?60000:20000;
+formatos=await secureApi.fetchYoutubeFormatos(vid,{presupuestoMs:Math.min(msFormatos,Math.max(8000,dlDeadline-Date.now()-15000))});
 guardarFormatosCache(vid,formatos);
 const topeReal=((formatos.videoOnly||[])[0]||{}).height||0;
 intentos.push({capa:'formatos',objetivo:'lista completa',resultado:((formatos.videoOnly||[]).length)+' video-only (max '+topeReal+'p), '+(formatos.progresivos||[]).length+' progresivos, '+(formatos.audioOnly||[]).length+' audio'+(formatos.conPo?', con PO token':', sin PO token'),ms:Date.now()-tInicioDl});
 }catch(e){
-const det=Array.isArray(e&&e.detalles)?e.detalles.map((d)=>String(d.cliente)+':'+String(d.razon||d.error||'ok').slice(0,40)).slice(0,5).join(', '):'';
+// 9 entradas (antes 5) para que se vea el estado del PO token/minter en los
+// intentos: es LA causa raiz cuando hay audio pero no video.
+const det=Array.isArray(e&&e.detalles)?e.detalles.map((d)=>String(d.cliente)+':'+String(d.razon||d.error||'ok').slice(0,40)).slice(0,9).join(', '):'';
 // Respaldo CERO configuracion: proveedores publicos de scraping (Piped +
 // Invidious). Sus URLs viajan por el proxy de la instancia, NO estan amarradas
 // a la IP del hosting y no exigen PO token: cuando YouTube bloquea la IP, el

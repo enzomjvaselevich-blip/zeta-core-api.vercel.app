@@ -1680,7 +1680,14 @@ async function fetchYoutubeMedia(videoId, type, quality, parentSignal, options =
     // la escalada no gaste segundos esperandolo justo cuando el presupuesto
     // es mas corto.
     const minterEnMarcha = (async () => {
-      try { return await acquireYoutubePoMinter(youtube); } catch { return null; }
+      // Los fallos del minter se LOGUEAN: es LA causa raiz cuando hay audio
+      // pero no video, y fallar en silencio lo vuelve indagnosticable.
+      try {
+        return await acquireYoutubePoMinter(youtube);
+      } catch (e) {
+        console.log('[potoken] minter fallo: ' + String(e && e.message || e).slice(0, 140));
+        return null;
+      }
     })();
     for (let round = 0; round < 3; round += 1) {
       if (Date.now() > deadline - 3000) break;
@@ -1868,7 +1875,13 @@ async function fetchYoutubeFormatos(videoId, opciones = {}) {
   // El minteo del PO token corre EN PARALELO desde el inicio: para video es
   // casi siempre necesario y asi no se espera al final de la escalada.
   const minterEnMarcha = (async () => {
-    try { return await acquireYoutubePoMinter(youtube); } catch { return null; }
+    // Igual que en la escalada: el fallo del minter se loguea, nunca se traga.
+    try {
+      return await acquireYoutubePoMinter(youtube);
+    } catch (e) {
+      console.log('[potoken] minter fallo (formatos): ' + String(e && e.message || e).slice(0, 140));
+      return null;
+    }
   })();
   const recogerCliente = async (cliente, poToken) => {
     try {
