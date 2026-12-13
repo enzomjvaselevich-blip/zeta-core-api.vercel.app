@@ -777,7 +777,9 @@ let candidatos=extraerUrls(data);
 if(!candidatos.length){
 return sendJson(502,{ok:false,message:'No se encontro una URL de media descargable para ese enlace.'});
 }
-const dlDeadline=Date.now()+45000;
+// Limite de operacion por pedido: en Vercel quedan 45s (maxDuration 60); en un
+// servidor propio (Docker/Render/Fly/Railway) se sube via DL_TIEMPO_LIMITE_MS.
+const dlDeadline=Date.now()+(Number(process.env.DL_TIEMPO_LIMITE_MS)||45000);
 let reScrapeado=false;
 for(let ronda=0;ronda<2;ronda+=1){
 for(const mediaUrl of candidatos){
@@ -878,7 +880,7 @@ const dlHeadersBase=hayCookie?{Cookie:cookieHeader}:{};
 // exito (capa 1 + capa 2 en paralelo). Si a los 10s nada paso el probe, se
 // responde 502 IP_BLOQUEADA con reintentar:true en ese momento: el bot
 // reintenta y Vercel rota la IP de salida.
-const dlDeadline=Date.now()+48000;
+const dlDeadline=Date.now()+(Number(process.env.DL_TIEMPO_LIMITE_MS)||48000);
 const tInicioDl=Date.now();
 const intentos=[];
 // debug=1: loguea y expone el diagnostico por cliente de la capa 1 (conteo

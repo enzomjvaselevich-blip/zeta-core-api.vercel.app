@@ -1,0 +1,22 @@
+# ZETA-CORE API en Render (Blueprint): Render detecta este archivo al crear un
+# "New +" -> "Blueprint" desde el repo de GitHub. Plan free: el contenedor se
+# duerme tras ~15 min sin trafico y despierta con el siguiente pedido (frio de
+# ~30-60s); el mux de videos largos NO tiene limite de tiempo como en Vercel.
+services:
+  - type: web
+    name: zeta-core-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: DL_KEY
+        sync: false          # obligatoria para /dl y /ytmp3//ytmp4 (clave del dueno)
+      - key: YOUTUBE_COOKIE
+        sync: false          # opcional: cookie de YouTube (la API auto-gestiona sesion anonima sin ella)
+      - key: YOUTUBE_VISITOR_DATA
+        sync: false          # opcional: visitor data de YouTube
+      - key: ADMIN_PASSWORD
+        sync: false          # opcional: panel admin
+      - key: DL_TIEMPO_LIMITE_MS
+        value: "180000"      # 3 min por descarga: en un servidor real el mux completo entra sobrado

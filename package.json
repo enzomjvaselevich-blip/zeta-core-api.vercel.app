@@ -2,6 +2,13 @@
   "name": "zeta-core-api",
   "version": "1.0.0",
   "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test lib/secure-api.test.js"
+  },
   "dependencies": {
     "@upstash/ratelimit": "^2.2.0",
     "@upstash/redis": "^1.39.0",
