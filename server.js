@@ -7,7 +7,7 @@ const server = http.createServer((req, res) => {
     if (!res.headersSent) {
       res.statusCode = 500;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.end(JSON.stringify({ ok: false, message: String(error && error.message || error).slice(0, 200) }, null, 2));
+      res.end(JSON.stringify({ ok: false, message: String(error && error.message || error).slice(0, 200) }));
     } else {
       res.destroy();
     }
