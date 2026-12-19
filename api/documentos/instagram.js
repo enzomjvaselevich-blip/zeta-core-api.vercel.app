@@ -159,6 +159,7 @@ async function fetchInstagramVideo(inputUrl, parentSignal) {
     throw secureApi.apiError(404, 'No se reconoce el enlace de Instagram. Acepta posts (instagram.com/p/...) y reels (instagram.com/reel/...).');
   }
   let esVideo = false;
+  let metaParcial = {};
 
   // Estrategia 1: embed oficial con UA de crawler (expone gql_data.shortcode_media).
   try {
@@ -171,6 +172,7 @@ async function fetchInstagramVideo(inputUrl, parentSignal) {
         const gql = JSON.parse(objeto);
         const sm = gql.shortcode_media || gql.data?.shortcode_media;
         esVideo = Boolean(sm && (sm.video_url || sm.is_video || sm.__typename === 'GraphVideo'));
+        if (sm) metaParcial = metadatosDe(sm);
         const media = mediaDesdeShortcodeMedia(sm);
         if (media) return media;
       }
@@ -179,18 +181,29 @@ async function fetchInstagramVideo(inputUrl, parentSignal) {
     if (parentSignal?.aborted) throw error;
   }
 
-  // Estrategia 2: pagina directa con UA de crawler (meta tags og:video / og:image).
+  // Estrategia 2: pagina directa con UA de crawler. Algunos reels no traen
+  // video_url en el embed, pero la pagina directa si trae el mp4 en
+  // video_versions (JSON escapado) o en los meta tags og:video / og:image.
   try {
     const html = await pedir(`https://www.instagram.com/p/${shortcode}/`, parentSignal);
     const ogVideo = (html.match(/<meta[^>]+property="og:video(?::secure_url)?"[^>]+content="([^"]+)"/) || [])[1];
     const ogTitle = decodificarEntidades((html.match(/<meta[^>]+property="og:title"[^>]+content="([^"]*)"/) || [])[1] || '');
-    if (ogVideo) {
-      return { ok: true, tipo: 'video', titulo: ogTitle || 'video de Instagram', descarga_directa: desescaparUrl(ogVideo) };
+    const ogImage = (html.match(/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/) || [])[1];
+    const miniatura = ogImage ? desescaparUrl(ogImage).replace(/&amp;/g, '&') : null;
+    let urlVideo = ogVideo ? desescaparUrl(ogVideo) : null;
+    if (!urlVideo) {
+      const versiones = html.match(/video_versions.{0,160}?"url"\s*:\s*"((?:[^"\\]|\\.)*)"/s);
+      if (versiones) {
+        const crudo = versiones[1].replace(/\\\//g, '/').replace(/\\u0026/gi, '&').replace(/&amp;/g, '&');
+        if (/^https?:\/\//i.test(crudo)) urlVideo = crudo;
+      }
+    }
+    if (urlVideo) {
+      return { ok: true, tipo: 'video', titulo: ogTitle || metaParcial.descripcion || 'video de Instagram', descarga_directa: urlVideo, miniatura, ...metaParcial };
     }
     if (!esVideo) {
-      const ogImage = (html.match(/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/) || [])[1];
       if (ogImage) {
-        return { ok: true, tipo: 'image', titulo: ogTitle || 'post de Instagram', links: [desescaparUrl(ogImage)] };
+        return { ok: true, tipo: 'image', titulo: ogTitle || 'post de Instagram', links: [desescaparUrl(ogImage)], ...metaParcial };
       }
     }
   } catch (error) {
