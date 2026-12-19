@@ -1678,7 +1678,7 @@ return sendJson(404,{ok:false,error:{message:String(e&&e.message||e).slice(0,220
 if(pathname==='/spotify'){
 try{
 const {fetchSpotifyAudio}=require('./documentos/spotify');
-return sendJson(200,{ok:true,...(await fetchSpotifyAudio(query))});
+return sendJson(200,{ok:true,...(await fetchSpotifyAudio(query,undefined,req,parsedUrl))});
 }catch(e){
 const codigo=Number(e&&e.statusCode)>=400&&Number(e&&e.statusCode)<=599?Number(e.statusCode):502;
 return sendJson(codigo,{ok:false,reintentar:(codigo===502||codigo===504)||undefined,message:String(e&&e.message||'Modulo Spotify no disponible').slice(0,200),error:e.message});

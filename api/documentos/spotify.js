@@ -6,6 +6,8 @@
 // scraping (servicios publicos que resuelven el MP3 completo); si ninguno
 // responde, cae al preview de 30s de Spotify (siempre disponible).
 const secureApi = require('../secure-api');
+const { searchYoutube } = require('./ytsearch');
+const { getYoutubeAudio } = require('./ytmp3');
 
 const BOT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
@@ -145,7 +147,7 @@ const PROVEEDORES = [
       try {
         const r = await fetch(`https://knightbotapi.stream/api/spotify?apikey=knight&url=${encodeURIComponent(urlSpotify)}`, {
           headers: { 'User-Agent': BOT_UA, Accept: 'application/json' },
-          signal: AbortSignal.timeout(20000),
+          signal: AbortSignal.timeout(5000),
         });
         if (!r.ok) return null;
         const j = await r.json();
@@ -166,6 +168,32 @@ async function resolverAudioCompleto(trackId, urlSpotify) {
   }
   return null;
 }
+
+// Resuelve audio completo via YouTube scraping (PO token + proveedores).
+// Busca el tema en YouTube y devuelve una URL /dl de la propia API.
+async function resolverYoutubeCompleto(titulo, artista, req, parsedUrl) {
+  try {
+    const query = String((artista ? artista + ' ' : '') + (titulo || '')).trim();
+    if (!query) return null;
+    const yt = await getYoutubeAudio(query);
+    const videoId = yt?.videoId;
+    if (!videoId) return null;
+    // Construir URL /dl (proxy de la API) para que la descarga salga por la
+    // misma IP que el scraping (evita el bloqueo por IP de googlevideo).
+    const hostCab = (req && req.headers && typeof req.headers.host === 'string') ? req.headers.host.trim() : '';
+    const dlKey = process.env.DL_KEY || process.env.dl_key || '';
+    if (hostCab && !hostCab.includes(' ')) {
+      const proto = (req.headers['x-forwarded-proto'] || '').toString().split(',')[0].trim() === 'http' ? 'http' : 'https';
+      return { proveedor: 'youtube-scraping', url: proto + '://' + hostCab + '/dl?query=' + encodeURIComponent(videoId) + '&kind=audio&key=' + encodeURIComponent(dlKey) };
+    }
+    // Fallback: URL directa de googlevideo (puede estar amarrada a la IP).
+    if (yt?.media?.url) return { proveedor: 'youtube-scraping', url: yt.media.url };
+    return null;
+  } catch (e) { return null; }
+}
+
+// (legacy) samplecut deshabilitado por rate-limit; se mantiene por compatibilidad.
+async function resolverSamplecut(titulo, artista) { return null; }
 
 async function buscarItunes(query, parentSignal) {
   try {
@@ -192,7 +220,7 @@ async function buscarItunes(query, parentSignal) {
   } catch (e) { return null; }
 }
 
-async function fetchSpotifyAudio(inputUrl, parentSignal) {
+async function fetchSpotifyAudio(inputUrl, parentSignal, req, parsedUrl) {
   let trackId = extraerTrackId(inputUrl);
   if (!trackId) {
     // Tratar como busqueda por nombre.
@@ -204,24 +232,46 @@ async function fetchSpotifyAudio(inputUrl, parentSignal) {
   if (!trackId) {
     // Busqueda por nombre: fallback a iTunes (Spotify search esta rate-limited).
     const it = await buscarItunes(inputUrl, parentSignal);
-    if (it && it.preview) {
-      return {
-        ok: true,
-        tipo: 'preview',
-        titulo: it.titulo,
-        artista: it.artista,
-        album: it.album,
-        genero: it.genero,
-        fecha: it.fecha,
-        duracion: it.duracion,
-        miniatura: it.miniatura,
-        descarga_directa: it.preview,
-        preview: it.preview,
-        proveedor: 'itunes-preview',
-        explicito: false,
-        spotify_url: null,
-        aviso: 'Busqueda por nombre: audio preview de iTunes (Spotify search no disponible).',
-      };
+    if (it) {
+      // Intentar audio completo via samplecut (YouTube) antes de caer al preview.
+      const completo = await resolverYoutubeCompleto(it.titulo, it.artista, req, parsedUrl);
+      if (completo) {
+        return {
+          ok: true,
+          tipo: 'audio',
+          titulo: it.titulo,
+          artista: it.artista,
+          album: it.album,
+          genero: it.genero,
+          fecha: it.fecha,
+          duracion: it.duracion,
+          miniatura: it.miniatura,
+          descarga_directa: completo.url,
+          preview: it.preview,
+          proveedor: completo.proveedor,
+          explicito: false,
+          spotify_url: null,
+        };
+      }
+      if (it.preview) {
+        return {
+          ok: true,
+          tipo: 'preview',
+          titulo: it.titulo,
+          artista: it.artista,
+          album: it.album,
+          genero: it.genero,
+          fecha: it.fecha,
+          duracion: it.duracion,
+          miniatura: it.miniatura,
+          descarga_directa: it.preview,
+          preview: it.preview,
+          proveedor: 'itunes-preview',
+          explicito: false,
+          spotify_url: null,
+          aviso: 'Busqueda por nombre: audio preview de iTunes (Spotify search no disponible).',
+        };
+      }
     }
     throw secureApi.apiError(400, 'No se reconoce el enlace o no se encontro la cancion. Pasa un link de Spotify o un nombre de cancion.');
   }
@@ -229,8 +279,9 @@ async function fetchSpotifyAudio(inputUrl, parentSignal) {
 
   const meta = await metadataDeSpotify(trackId, parentSignal);
 
-  // Intentar proveedores de audio completo.
-  const completo = await resolverAudioCompleto(trackId, urlSpotify);
+  // Intentar proveedores de audio completo (knightbot + samplecut/YouTube).
+  let completo = await resolverAudioCompleto(trackId, urlSpotify);
+  if (!completo) completo = await resolverYoutubeCompleto(meta.titulo, meta.artista, req, parsedUrl);
   if (completo) {
     return {
       ok: true,
@@ -274,4 +325,4 @@ async function fetchSpotifyAudio(inputUrl, parentSignal) {
   throw secureApi.apiError(404, 'Spotify no expuso audio para esta track (sin preview ni proveedor disponible).');
 }
 
-module.exports = { fetchSpotifyAudio, extraerTrackId };
+module.exports = { fetchSpotifyAudio, extraerTrackId, resolverYoutubeCompleto };
