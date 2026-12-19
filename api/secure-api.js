@@ -400,7 +400,8 @@ async function buscarTikTokDirecta(query, limit, parentSignal) {
 // Fuente b: buscador de tikwm con headers de navegador real. Si Cloudflare lo
 // challengea se marca como bloqueada y no se reintenta.
 async function buscarTikwmSearch(query, limit, parentSignal) {
-  const endpoint = `https://www.tikwm.com/api/feed/search?q=${encodeURIComponent(query)}&count=${Math.min(Math.max(Number(limit) || 5, 1), 20)}`;
+  // tikwm usa "keywords" (no "q"): con "q" responde code -1 al instante.
+  const endpoint = `https://www.tikwm.com/api/feed/search?keywords=${encodeURIComponent(query)}&count=${Math.min(Math.max(Number(limit) || 5, 1), 20)}&cursor=0`;
   const response = await fetch(endpoint, {
     headers: {
       'User-Agent': NAVEGADOR_UA,
@@ -708,6 +709,36 @@ async function buscarEnMotorTikTok(motor, query, limit, parentSignal) {
   }));
 }
 
+// Fuente naver: buscador web de Naver con site:tiktok.com. Sus resultados
+// traen links directos @usuario/video/<id> y no exige clave ni firma.
+async function buscarNaverTikTok(query, limit, parentSignal) {
+  const q = encodeURIComponent(`site:tiktok.com ${query}`);
+  const { text } = await fetchTextSafe(`https://search.naver.com/search.naver?query=${q}`, {
+    allowedHosts: ['search.naver.com', 'www.naver.com', 'naver.com'],
+    parentSignal,
+    timeoutMs: 4500,
+    headers: { 'user-agent': NAVEGADOR_UA, 'accept-language': 'es-ES,es;q=0.9,en;q=0.8' },
+  });
+  const salida = [];
+  const vistos = new Set();
+  for (const { videoId, username } of extraerVideosTikTokDeHtml(text)) {
+    if (vistos.has(videoId)) continue;
+    vistos.add(videoId);
+    salida.push({
+      type: 'video',
+      videoId,
+      title: '',
+      url: `https://www.tiktok.com/@${username}/video/${videoId}`,
+      thumbnail: '',
+      duration: 0,
+      author: { username, nickname: '' },
+      stats: { views: 0, likes: 0, comments: 0, shares: 0 },
+    });
+    if (salida.length >= limit) break;
+  }
+  return salida;
+}
+
 // Enriquecido en paralelo (8s por video) con fuentes que si responden desde
 // datacenter: oEmbed publico de TikTok y el endpoint de descarga de tikwm.
 async function enriquecerResultadoTikTok(candidato, parentSignal) {
@@ -892,11 +923,18 @@ async function buscarTikTokMultiFuente(query, limit, parentSignal) {
   if (!candidatos.length) {
     // Carrera de la ronda 1 contra un tope de 6.5s: si una fuente se clava,
     // se prosigue con lo que haya y el resto del presupuesto va a la ronda 2.
+    // Cada fuente junta sus resultados apenas termina, aunque la ronda venza.
+    const lanzar = (nombre, promesa) => {
+      const p = medir(nombre, promesa);
+      p.then((r) => { juntar(r.value); });
+      return p;
+    };
     const ronda1 = await Promise.race([
       Promise.all([
-        medir('directa', buscarTikTokDirecta(query, limit, parentSignal)),
-        medir('tikwm', buscarTikwmSearch(query, limit, parentSignal)),
-        medir('searx', buscarSearxTikTok(query, limit, parentSignal)),
+        lanzar('directa', buscarTikTokDirecta(query, limit, parentSignal)),
+        lanzar('tikwm', buscarTikwmSearch(query, limit, parentSignal)),
+        lanzar('searx', buscarSearxTikTok(query, limit, parentSignal, 4000)),
+        lanzar('naver', buscarNaverTikTok(query, limit, parentSignal)),
         medir('ddg', buscarEnMotorTikTok('ddg', query, limit, parentSignal)),
         medir('ddglite', buscarEnMotorTikTok('ddglite', query, limit, parentSignal)),
         medir('bing', buscarEnMotorTikTok('bing', query, limit, parentSignal)),
@@ -904,7 +942,7 @@ async function buscarTikTokMultiFuente(query, limit, parentSignal) {
       new Promise((resolve) => setTimeout(() => resolve('timeout'), 6500)),
     ]);
     if (Array.isArray(ronda1)) {
-      const nombres = ['directa', 'tikwm', 'searx', 'ddg', 'ddglite', 'bing'];
+      const nombres = ['directa', 'tikwm', 'searx', 'naver', 'ddg', 'ddglite', 'bing'];
       nombres.forEach((nombre, i) => fuentes.push([nombre, ronda1[i] || { status: 'rejected', reason: new Error('sin resultado') }]));
     } else {
       fuentes.push(['ronda1', { status: 'rejected', reason: new Error('ronda 1 supero 6.5s') }]);
@@ -920,6 +958,7 @@ async function buscarTikTokMultiFuente(query, limit, parentSignal) {
       const segunda = [
         ['directa2', buscarTikTokDirecta(query, limit, parentSignal)],
         ['tikwm2', buscarTikwmSearch(query, limit, parentSignal)],
+        ['naver2', buscarNaverTikTok(query, limit, parentSignal)],
         ['searx2', buscarSearxTikTok(query, limit, parentSignal, restante)],
         ['ddg2', buscarEnMotorTikTok('ddg', query, limit, parentSignal)],
         ['ddglite2', buscarEnMotorTikTok('ddglite', query, limit, parentSignal)],
