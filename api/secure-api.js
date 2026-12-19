@@ -712,16 +712,37 @@ async function buscarEnMotorTikTok(motor, query, limit, parentSignal) {
 // Fuente naver: buscador web de Naver con site:tiktok.com. Sus resultados
 // traen links directos @usuario/video/<id> y no exige clave ni firma.
 async function buscarNaverTikTok(query, limit, parentSignal) {
-  const q = encodeURIComponent(`site:tiktok.com ${query}`);
-  const { text } = await fetchTextSafe(`https://search.naver.com/search.naver?query=${q}`, {
-    allowedHosts: ['search.naver.com', 'www.naver.com', 'naver.com'],
-    parentSignal,
-    timeoutMs: 4500,
-    headers: { 'user-agent': NAVEGADOR_UA, 'accept-language': 'es-ES,es;q=0.9,en;q=0.8' },
-  });
+  // Variantes: "site:" a veces devuelve 0 y la variante con "video" si trae
+  // resultados; se piden en paralelo y se juntan sin repetir.
+  const variantes = [
+    `site:tiktok.com ${query}`,
+    `tiktok ${query} video`,
+    `${query} tiktok video`,
+    `site:tiktok.com ${query} video`,
+  ];
   const salida = [];
   const vistos = new Set();
-  for (const { videoId, username } of extraerVideosTikTokDeHtml(text)) {
+  const pedir = async (q) => {
+    try {
+      const { text } = await fetchTextSafe(`https://search.naver.com/search.naver?query=${encodeURIComponent(q)}`, {
+        allowedHosts: ['search.naver.com', 'www.naver.com', 'naver.com'],
+        parentSignal,
+        timeoutMs: 4500,
+        headers: { 'user-agent': NAVEGADOR_UA, 'accept-language': 'es-ES,es;q=0.9,en;q=0.8' },
+      });
+      return extraerVideosTikTokDeHtml(text);
+    } catch (error) {
+      if (parentSignal?.aborted) throw error;
+      return [];
+    }
+  };
+  const lotes = await Promise.all(variantes.map(pedir));
+  const intercalado = [];
+  let max = Math.max(0, ...lotes.map((l) => l.length));
+  for (let i = 0; i < max; i += 1) {
+    for (const lote of lotes) if (lote[i]) intercalado.push(lote[i]);
+  }
+  for (const { videoId, username } of intercalado) {
     if (vistos.has(videoId)) continue;
     vistos.add(videoId);
     salida.push({
