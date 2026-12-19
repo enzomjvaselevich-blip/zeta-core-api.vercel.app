@@ -9,6 +9,45 @@ const secureApi = require('../secure-api');
 
 const BOT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
+// Cache del token anonimo de Spotify (extraido del embed).
+let tokenCache = { token: null, expiresAt: 0 };
+
+async function obtenerTokenAnonimo(parentSignal) {
+  if (tokenCache.token && tokenCache.expiresAt > Date.now() + 60000) return tokenCache.token;
+  try {
+    const html = await pedirTexto('https://open.spotify.com/embed/track/4uLU6hMCjMI75M1A2tKUQC', parentSignal, 15000);
+    const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+    if (!m) return null;
+    const d = JSON.parse(m[1]);
+    const session = d?.props?.pageProps?.state?.settings?.session;
+    if (session?.accessToken) {
+      tokenCache.token = session.accessToken;
+      tokenCache.expiresAt = Number(session.accessTokenExpirationTimestampMs) || (Date.now() + 30 * 60 * 1000);
+      return tokenCache.token;
+    }
+  } catch (e) {}
+  return null;
+}
+
+async function buscarTrackSpotify(query, parentSignal) {
+  const token = await obtenerTokenAnonimo(parentSignal);
+  if (!token) return null;
+  try {
+    const r = await fetch('https://api.spotify.com/v1/search?q=' + encodeURIComponent(query) + '&type=track&limit=5', {
+      headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' },
+      signal: parentSignal ? AbortSignal.any([parentSignal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
+    });
+    if (!r.ok) return null;
+    const j = await r.json();
+    const items = j?.tracks?.items;
+    if (Array.isArray(items) && items.length) {
+      const t = items[0];
+      return 'https://open.spotify.com/track/' + t.id;
+    }
+  } catch (e) {}
+  return null;
+}
+
 function extraerTrackId(input) {
   const s = String(input || '').trim();
   let m = s.match(/spotify\.com\/(?:embed\/)?track\/([A-Za-z0-9]+)/i);
@@ -128,10 +167,63 @@ async function resolverAudioCompleto(trackId, urlSpotify) {
   return null;
 }
 
+async function buscarItunes(query, parentSignal) {
+  try {
+    const q = encodeURIComponent(String(query || '').trim());
+    const r = await fetch('https://itunes.apple.com/search?term=' + q + '&media=music&limit=1', {
+      headers: { 'User-Agent': BOT_UA, Accept: 'application/json' },
+      signal: parentSignal ? AbortSignal.any([parentSignal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000),
+    });
+    if (!r.ok) return null;
+    const j = await r.json();
+    const it = Array.isArray(j && j.results) && j.results[0];
+    if (!it) return null;
+    const cover = it.artworkUrl100 ? it.artworkUrl100.replace('100x100', '600x600') : null;
+    return {
+      titulo: it.trackName || it.collectionName || 'track',
+      artista: it.artistName || null,
+      album: it.collectionName || null,
+      genero: it.primaryGenreName || null,
+      fecha: it.releaseDate || null,
+      duracion: it.trackTimeMillis ? Math.round(it.trackTimeMillis / 1000) : null,
+      miniatura: cover,
+      preview: it.previewUrl || null,
+    };
+  } catch (e) { return null; }
+}
+
 async function fetchSpotifyAudio(inputUrl, parentSignal) {
-  const trackId = extraerTrackId(inputUrl);
+  let trackId = extraerTrackId(inputUrl);
   if (!trackId) {
-    throw secureApi.apiError(400, 'No se reconoce el enlace de Spotify. Acepta open.spotify.com/track/<id> o spotify:track:<id>.');
+    // Tratar como busqueda por nombre.
+    const encontrado = await buscarTrackSpotify(inputUrl, parentSignal);
+    if (encontrado) {
+      trackId = extraerTrackId(encontrado);
+    }
+  }
+  if (!trackId) {
+    // Busqueda por nombre: fallback a iTunes (Spotify search esta rate-limited).
+    const it = await buscarItunes(inputUrl, parentSignal);
+    if (it && it.preview) {
+      return {
+        ok: true,
+        tipo: 'preview',
+        titulo: it.titulo,
+        artista: it.artista,
+        album: it.album,
+        genero: it.genero,
+        fecha: it.fecha,
+        duracion: it.duracion,
+        miniatura: it.miniatura,
+        descarga_directa: it.preview,
+        preview: it.preview,
+        proveedor: 'itunes-preview',
+        explicito: false,
+        spotify_url: null,
+        aviso: 'Busqueda por nombre: audio preview de iTunes (Spotify search no disponible).',
+      };
+    }
+    throw secureApi.apiError(400, 'No se reconoce el enlace o no se encontro la cancion. Pasa un link de Spotify o un nombre de cancion.');
   }
   const urlSpotify = `https://open.spotify.com/track/${trackId}`;
 
