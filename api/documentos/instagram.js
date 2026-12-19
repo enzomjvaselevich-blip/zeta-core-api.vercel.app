@@ -90,11 +90,50 @@ function tituloDeShortcodeMedia(sm) {
   return decodificarEntidades(String(caption)).slice(0, 300) || null;
 }
 
+// El id de un post de Instagram guarda la fecha de publicacion en sus primeros
+// bits (milisegundos desde la epoca propia de Instagram, 1314220021721).
+function fechaDeId(id) {
+  try {
+    const ms = Number(BigInt(String(id)) >> 23n) + 1314220021721;
+    if (!Number.isFinite(ms) || ms < 1420000000000 || ms > Date.now() + 86400000) return null;
+    return new Date(ms).toISOString();
+  } catch { return null; }
+}
+
+// Metadatos extra del post (autor, fecha, duracion, vistas, likes, comentarios,
+// audio y descripcion) para que el bot los muestre en el caption.
+function metadatosDe(sm) {
+  const meta = {};
+  if (!sm || typeof sm !== 'object') return meta;
+  const username = sm.owner?.username;
+  if (username) meta.autor = String(username);
+  if (typeof sm.owner?.is_verified === 'boolean') meta.autor_verificado = sm.owner.is_verified;
+  const fecha = fechaDeId(sm.id);
+  if (fecha) meta.fecha = fecha;
+  if (sm.video_duration != null && Number.isFinite(Number(sm.video_duration))) meta.duracion = Number(sm.video_duration);
+  if (sm.video_view_count != null && Number.isFinite(Number(sm.video_view_count))) meta.vistas = Number(sm.video_view_count);
+  const likes = sm.edge_liked_by?.count ?? sm.edge_media_preview_like?.count;
+  if (likes != null && Number.isFinite(Number(likes))) meta.likes = Number(likes);
+  const comentarios = sm.edge_media_to_comment?.count ?? sm.edge_media_to_parent_comment?.count;
+  if (comentarios != null && Number.isFinite(Number(comentarios))) meta.comentarios = Number(comentarios);
+  const mus = sm.clips_music_attribution_info;
+  if (mus) {
+    const artista = String(mus.artist_name || '').trim();
+    const cancion = String(mus.song_name || '').trim();
+    if (mus.uses_original_audio) meta.audio = artista ? `Original - ${artista}` : 'Audio original';
+    else if (cancion || artista) meta.audio = [cancion, artista].filter(Boolean).join(' - ');
+  }
+  const caption = sm.edge_media_to_caption?.edges?.[0]?.node?.text || sm.title || '';
+  if (caption) meta.descripcion = decodificarEntidades(String(caption)).slice(0, 1200);
+  return meta;
+}
+
 function mediaDesdeShortcodeMedia(sm) {
   if (!sm || typeof sm !== 'object') return null;
   const titulo = tituloDeShortcodeMedia(sm);
+  const meta = metadatosDe(sm);
   if (sm.video_url) {
-    return { ok: true, tipo: 'video', titulo: titulo || 'video de Instagram', descarga_directa: desescaparUrl(sm.video_url), miniatura: sm.display_url ? desescaparUrl(sm.display_url) : null };
+    return { ok: true, tipo: 'video', titulo: titulo || 'video de Instagram', descarga_directa: desescaparUrl(sm.video_url), miniatura: sm.display_url ? desescaparUrl(sm.display_url) : null, ...meta };
   }
   const hijos = sm.edge_sidecar_to_children?.edges || [];
   if (hijos.length) {
@@ -102,14 +141,14 @@ function mediaDesdeShortcodeMedia(sm) {
     if (links.length) {
       const primerVideo = hijos.find((e) => e?.node?.video_url);
       if (primerVideo) {
-        return { ok: true, tipo: 'video', titulo: titulo || 'video de Instagram', descarga_directa: desescaparUrl(primerVideo.node.video_url), links, miniatura: sm.display_url ? desescaparUrl(sm.display_url) : null };
+        return { ok: true, tipo: 'video', titulo: titulo || 'video de Instagram', descarga_directa: desescaparUrl(primerVideo.node.video_url), links, miniatura: sm.display_url ? desescaparUrl(sm.display_url) : null, ...meta };
       }
-      return { ok: true, tipo: 'image', titulo: titulo || 'post de Instagram', links };
+      return { ok: true, tipo: 'image', titulo: titulo || 'post de Instagram', links, ...meta };
     }
     return null;
   }
   if (sm.display_url && (sm.__typename === 'GraphImage' || sm.__typename === 'GraphSidecar')) {
-    return { ok: true, tipo: 'image', titulo: titulo || 'post de Instagram', links: [desescaparUrl(sm.display_url)] };
+    return { ok: true, tipo: 'image', titulo: titulo || 'post de Instagram', links: [desescaparUrl(sm.display_url)], ...meta };
   }
   return null;
 }
