@@ -775,7 +775,7 @@ const query=rawQuery.trim();
 const qualityParam=parsedUrl.searchParams.get('quality')||'best';
 const limitParam=parsedUrl.searchParams.get('limit')||'5';
 const isSearchRoute=['/ytsearch','/ttsearch'].includes(pathname);
-if(!query&&['/ytmp3','/ytmp4','/youtube','/ytsearch','/tiktok','/ttsearch','/xvideo','/instagram','/facebook','/dl'].includes(pathname)){
+if(!query&&['/ytmp3','/ytmp4','/youtube','/ytsearch','/tiktok','/ttsearch','/xvideo','/instagram','/facebook','/dl','/spotify'].includes(pathname)){
 return sendJson(400,{ok:false,message:'Falta el parametro query o url'});
 }
 if(!isSearchRoute&&pathname!=='/'&&!VALID_QUALITY.test(qualityParam)){
@@ -1673,6 +1673,15 @@ const data=pathname==='/instagram'?await fetchInstagramVideo(query):await fetchF
 return sendJson(200,data);
 }catch(e){
 return sendJson(404,{ok:false,error:{message:String(e&&e.message||e).slice(0,220)}});
+}
+}
+if(pathname==='/spotify'){
+try{
+const {fetchSpotifyAudio}=require('./documentos/spotify');
+return sendJson(200,{ok:true,...(await fetchSpotifyAudio(query))});
+}catch(e){
+const codigo=Number(e&&e.statusCode)>=400&&Number(e&&e.statusCode)<=599?Number(e.statusCode):502;
+return sendJson(codigo,{ok:false,reintentar:(codigo===502||codigo===504)||undefined,message:String(e&&e.message||'Modulo Spotify no disponible').slice(0,200),error:e.message});
 }
 }
 if(pathname==='/gacha/tirar'){
