@@ -64,7 +64,37 @@ const dlMediaCache=new Map();
 // Memoria del cliente que paso el probe por videoId|kind (TTL 6h): la proxima
 // resolucion prueba ESE cliente primero en vez de arrancar del candidato 1.
 const dlClienteCache=new Map();
+// Respuesta JSON de /ytmp3 y /ytmp4 ya resuelta: el mismo video repetido
+// responde al instante (TTL corto: el enlace pasa por /dl, que re-resuelve).
+const ytmpJsonCache=new Map();
+const YTMP_JSON_TTL_MS=5*60*1000;
+// Tiempo maximo total para responder el JSON de /ytmp3 o /ytmp4 (ms).
+// Configurable con YTMP_TIEMPO_LIMITE_MS. Antes una resolucion fallida
+// podia tardar 50s+; ahora responde JSON a tiempo para que el bot reintente.
+const YTMP_TIEMPO_LIMITE_MS=Math.max(4000,Number(process.env.YTMP_TIEMPO_LIMITE_MS)||18000);
 const IP_BLOCKED_MESSAGE='El hosting (Vercel) está bloqueado por YouTube/TikTok para descargas. La descarga debe hacerse desde una IP residencial.';
+
+// Arma el enlace de descarga_directa del JSON: los hosts amarrados a la IP
+// (googlevideo) y los proxies publicos (proxy_dl) pasan por /dl; el resto
+// se entrega tal cual.
+function armarDescargaDirecta(req,parsedUrl,videoId,isAudio,qualityParam,mediaUrl,proxyDl){
+try{
+const vaPorDl=proxyDl===true||/googlevideo\.com/.test(new URL(mediaUrl).host)||/savenow\.to$/.test(new URL(mediaUrl).host);
+if(vaPorDl){
+const hostCab=(req.headers&&typeof req.headers.host==='string')?req.headers.host.trim():'';
+if(hostCab&&!hostCab.includes(' ')){
+const proto=(req.headers['x-forwarded-proto']||'').toString().split(',')[0].trim()==='http'?'http':'https';
+const claveReq=parsedUrl.searchParams.get('key')||(Array.isArray(req.headers['x-api-key'])?req.headers['x-api-key'][0]:req.headers['x-api-key'])||'';
+const calidadWrapper=(!isAudio&&qualityParam&&/^(?:144|240|360|480|720|1080|1440|2160)p$/.test(String(qualityParam)))?'&quality='+encodeURIComponent(String(qualityParam)):'';
+return proto+'://'+hostCab+'/dl?query='+encodeURIComponent(videoId)+'&kind='+encodeURIComponent(isAudio?'audio':'video')+calidadWrapper+'&key='+encodeURIComponent(String(claveReq||''));
+}
+}
+}catch(e){console.log("[ytmp] wrapper descarga_directa fallo: "+String(e&&e.message||e).slice(0,120));}
+return mediaUrl;
+}
+
+// Espera una promesa con limite de tiempo y valor por defecto.
+function conLimite(promesa,ms,porDefecto=0){return Promise.race([Promise.resolve(promesa).catch(()=>porDefecto),new Promise((r)=>setTimeout(()=>r(porDefecto),ms))]);}
 
 function pedirHttps(targetUrl,headers,timeoutMs=10000){
 return new Promise((resolve,reject)=>{
@@ -416,7 +446,7 @@ try{
 const r=await fetch('https://www.youtube.com/watch?v='+videoId+'&hl=es',{headers:{'User-Agent':BROWSER_UA,'Accept-Language':'es-AR,es;q=0.9',Cookie:'SOCS=CAI; CONSENT=YES+cb.20210328-17-p0.en+FX+678'},signal:AbortSignal.timeout(6000)});
 const t=await r.text();
 const m=t.match(/"lengthSeconds":"(\d+)"/)||t.match(/"lengthSeconds": ?"?(\d+)/)||t.match(/"approxDurationMs":"(\d+)"/);
-const seg=m?(String(m[0]).includes('Ms')?Math.round(Number(m[1])/1000):Number(m[1])):0;
+let seg=m?(String(m[0]).includes('Ms')?Math.round(Number(m[1])/1000):Number(m[1])):0;
 if(!seg){
 // Fallback meta ISO-8601 (PT22M18S) del reproductor embebido.
 const iso=t.match(/itemprop="duration" content="([^"]+)"/)||t.match(/"duration":"(PT[^"]+)"/);
@@ -1347,6 +1377,22 @@ return streamMedia(req,res,sendJson,requestId,salida.url,{referer:'https://www.y
 return sendJson(502,{ok:false,error:'IP_BLOQUEADA',reintentar:true,message:'Ningun cliente pudo descargar desde este hosting. Vercel rota la IP de salida: reintentar suele funcionar.',intentos:[...intentos.slice(-6)]});
 }
 if(pathname==='/ytmp3'||pathname==='/ytmp4'||pathname==='/youtube'||pathname==='/ytsearch'){
+// Respuesta JSON ya resuelta para este video y tipo: se devuelve al instante.
+const ytmpCacheHit=()=>{
+if(!/^[a-zA-Z0-9_-]{11}$/.test(String(videoId||'')))return null;
+const clave=videoId+'|'+(pathname==='/ytmp3'?'audio':'video')+'|'+(parsedUrl.searchParams.get('quality')||'best');
+const guardado=ytmpJsonCache.get(clave);
+if(!guardado)return null;
+if(guardado.expiresAt<=Date.now()){ytmpJsonCache.delete(clave);return null;}
+const cuerpo={...guardado.cuerpo};
+const mediaGuardada=guardado.media||{};
+if(typeof guardado.mediaUrl==='string'){
+if(guardado.vaPorDl)cuerpo.descarga_directa=armarDescargaDirecta(req,parsedUrl,cuerpo.videoId||videoId,guardado.isAudio,guardado.quality,guardado.mediaUrl,true);
+else cuerpo.descarga_directa=guardado.mediaUrl;
+}
+console.log('[ytmp] cache JSON ('+(cuerpo.videoId||videoId)+')');
+return sendJson(200,cuerpo);
+};
 let videoId=query;
 let searchMeta=null;
 let listaBusqueda=null;
@@ -1397,7 +1443,15 @@ const isAudio=pathname==='/ytmp3';
 // Presupuesto global 32s para dejar lugar al plan B (resultados alternativos
 // de la busqueda) en la misma peticion.
 const t0Ytmp=Date.now();
-const restanteYtmp=()=>32000-(Date.now()-t0Ytmp);
+const restanteYtmp=()=>YTMP_TIEMPO_LIMITE_MS-(Date.now()-t0Ytmp);
+// Corta una espera cuando se acaba el presupuesto: la respuesta JSON sale a
+// tiempo aunque alguna capa siga colgada.
+const dentroDelPresupuesto=(promesa)=>new Promise((resolve,reject)=>{
+const ms=restanteYtmp();
+if(ms<=0){reject(new Error('presupuesto de resolucion agotado'));return;}
+const timer=setTimeout(()=>reject(new Error('presupuesto de resolucion agotado ('+YTMP_TIEMPO_LIMITE_MS+'ms)')),ms);
+promesa.then((valor)=>{clearTimeout(timer);resolve(valor);},(error)=>{clearTimeout(timer);reject(error);});
+});
 // Si en ESTA peticion la capa 1 ya devolvio LOGIN_REQUIRED, los siguientes
 // candidatos van directo a capa 2 (la capa 1 no cambia de opinion por IP).
 let loginDetectado=false;
@@ -1411,7 +1465,7 @@ let errorCapa1=null;
 // datacenter de Vercel. AbortController de 10s por intento.
 const resolverSaveTubeYtmp=async(vid)=>{
 if(!saveTube)throw new Error('savetube modulo no disponible: '+(saveTubeLoadError&&saveTubeLoadError.message||''));
-const st=await saveTube.resolverSaveTube({videoId:vid,kind:isAudio?'audio':'video',calidad:qualityParam,timeoutMs:10000});
+const st=await saveTube.resolverSaveTube({videoId:vid,kind:isAudio?'audio':'video',calidad:qualityParam,timeoutMs:Math.min(8000,Math.max(2000,restanteYtmp()))});
 const contenidoSt=await sondearContenidoMedia(st.url);
 if(!contenidoSt.ok)throw new Error('savetube contenido invalido: '+contenidoSt.razon);
 console.log('[ytmp]['+vid+'] savetube gano ('+st.detalle+' contenido OK)');
@@ -1426,7 +1480,7 @@ return {url:st.url,headers:st.headers,fuente:'savetube',proxy_dl:false,quality:s
 // m4a; video: progresivo completo (itag 18) que reproduce directo.
 const resolverProveedoresYtmp=async(vid)=>{
 if(!proveedores)throw new Error('proveedores modulo no disponible: '+(proveedoresLoadError&&proveedoresLoadError.message||''));
-const lotePv=await proveedores.resolverFormatosProveedores(vid,{presupuestoMs:18000});
+const lotePv=await proveedores.resolverFormatosProveedores(vid,{presupuestoMs:Math.min(15000,Math.max(3000,restanteYtmp()-500))});
 if(!lotePv)throw new Error('proveedores sin respuesta util');
 const elegidoPv=isAudio?((lotePv.audioOnly||[])[0]):((lotePv.progresivos||[])[0]||(lotePv.videoOnly||[])[0]);
 if(!elegidoPv||!elegidoPv.url)throw new Error('proveedores sin stream util');
@@ -1437,16 +1491,18 @@ return {url:elegidoPv.url,headers:{},fuente:lotePv.fuente,proxy_dl:false,quality
 };
 const resolverY2DownYtmp=async(vid)=>{
 if(!y2down)throw new Error('y2down modulo no disponible: '+(y2downLoadError&&y2downLoadError.message||''));
-const st=await y2down.resolverY2Down({videoId:vid,kind:isAudio?'audio':'video',calidad:qualityParam,timeoutMs:20000});
+const st=await y2down.resolverY2Down({videoId:vid,kind:isAudio?'audio':'video',calidad:qualityParam,timeoutMs:Math.min(12000,Math.max(3000,restanteYtmp()-500))});
 const contenidoY2=await sondearContenidoMedia(st.url);
 if(!contenidoY2.ok)throw new Error('y2down contenido invalido: '+contenidoY2.razon);
 console.log('[ytmp]['+vid+'] y2down gano ('+st.detalle+' contenido OK)');
 return {url:st.url,headers:st.headers,fuente:'y2down',proxy_dl:false,quality:st.calidad,detalle:st.detalle,basic_info:{title:st.titulo||'',duration:st.duracion||0,author:''},thumbnail:st.thumbnail||''};
 };
+// Busca la respuesta JSON ya resuelta antes de gastar tiempo en las capas.
+{const hit=ytmpCacheHit();if(hit)return hit;}
 if(!saltarCapa1){
 const correrCapa1Carrera=async()=>{
 try{
-return await pedirCapa1Ytmp(Math.min(18000,Math.max(12000,restanteYtmp()-13000)));}catch(e){errorCapa1=e;throw e;}
+return await pedirCapa1Ytmp(Math.min(14000,Math.max(6000,restanteYtmp()-8000)));}catch(e){errorCapa1=e;throw e;}
 };
 let errorSt=null;
 let errorY2=null;
@@ -1459,14 +1515,14 @@ promesaY2.catch(()=>{});
 const promesaPv=resolverProveedoresYtmp(vid).catch(()=>{});
 promesaPv.catch(()=>{});
 try{
-media=await Promise.any([promesaCapa1,promesaSt,promesaY2,promesaPv]);
+media=await dentroDelPresupuesto(Promise.any([promesaCapa1,promesaSt,promesaY2,promesaPv]));
 }catch(agregado){
 errorCapa1=errorCapa1||(errorSt||new Error('capa 1, savetube y y2down fallaron'));
 }
 console.log('[ytmp]['+vid+'] carrera capa1+savetube+y2down: '+(media&&media.url?'OK '+media.fuente:'todos fallaron')+' ('+(Date.now()-t0Ytmp)+'ms)');
 }else{
 try{
-media=await Promise.any([resolverSaveTubeYtmp(vid),resolverY2DownYtmp(vid),resolverProveedoresYtmp(vid)]);
+media=await dentroDelPresupuesto(Promise.any([resolverSaveTubeYtmp(vid),resolverY2DownYtmp(vid),resolverProveedoresYtmp(vid)]));
 }catch(e){errorCapa1=e;}
 }
 if(!media||!media.url){
@@ -1474,9 +1530,9 @@ if(!media||!media.url){
 // come el presupuesto que necesita la capa 2.
 const loginRequerido=!!(errorCapa1&&(errorCapa1.code==='YOUTUBE_LOGIN_REQUIRED'||/LOGIN_REQUIRED/.test(String(errorCapa1.message||''))));
 // Reintento unico con sesion anonima recien renovada (solo si queda presupuesto).
-if(!loginRequerido&&restanteYtmp()>=6000){
+if(!loginRequerido&&restanteYtmp()>=5000){
 try{await secureApi.obtenerSesionAnonima(true);console.log('[ytmp] reintento con sesion anonima renovada (restante '+restanteYtmp()+'ms)');}catch(e){}
-try{media=await pedirCapa1Ytmp(Math.min(5500,Math.max(3000,restanteYtmp()-500)),{cookie:false});console.log('[ytmp] reintento OK ('+(Date.now()-t0Ytmp)+'ms)');}catch(e2){console.log('[ytmp] reintento fallo: '+String(e2&&e2.message||e2).slice(0,120));}
+try{media=await pedirCapa1Ytmp(Math.min(4000,Math.max(2500,restanteYtmp()-500)),{cookie:false});console.log('[ytmp] reintento OK ('+(Date.now()-t0Ytmp)+'ms)');}catch(e2){console.log('[ytmp] reintento fallo: '+String(e2&&e2.message||e2).slice(0,120));}
 }
 }
 if(!media||!media.url){
@@ -1535,6 +1591,17 @@ const link=`https://www.youtube.com/watch?v=${videoId}`;
 const dlKeyServidor=process.env.DL_KEY||'';
 const claveEnviada=parsedUrl.searchParams.get('key')||(Array.isArray(req.headers['x-api-key'])?req.headers['x-api-key'][0]:req.headers['x-api-key'])||'';
 const faltaClaveDl=!!dlKeyServidor&&claveEnviada!==dlKeyServidor;
+const ytmpKeyCache=videoId+'|'+(isAudio?'audio':'video')+'|'+qualityParam;
+const ytmpCacheHitFinal=ytmpJsonCache.get(ytmpKeyCache);
+if(ytmpCacheHitFinal&&ytmpCacheHitFinal.expiresAt>Date.now()){
+const cuerpo={...ytmpCacheHitFinal.cuerpo};
+if(typeof ytmpCacheHitFinal.mediaUrl==='string'){
+if(ytmpCacheHitFinal.vaPorDl)cuerpo.descarga_directa=armarDescargaDirecta(req,parsedUrl,cuerpo.videoId||videoId,isAudio,qualityParam,ytmpCacheHitFinal.mediaUrl,true);
+else cuerpo.descarga_directa=ytmpCacheHitFinal.mediaUrl;
+}
+console.log('[ytmp] cache JSON ('+(cuerpo.videoId||videoId)+')');
+return sendJson(200,cuerpo);
+}
 let tituloFinal=titulo,canalFinal=canal;
 if(tituloFinal==='Desconocido'||canalFinal==='Desconocido'){
 try{
@@ -1543,7 +1610,8 @@ if(typeof oe.title==='string'&&oe.title)tituloFinal=oe.title;
 if(typeof oe.author_name==='string'&&oe.author_name)canalFinal=oe.author_name;
 }catch(e){}
 }
-return sendJson(200,{
+const descargaDirectaFinal=armarDescargaDirecta(req,parsedUrl,videoId,isAudio,qualityParam,media.url,media.proxy_dl);
+const cuerpoRespuesta={
 ok:true,
 tipo:isAudio?'Audio MP3':'Video MP4',
 titulo:tituloFinal,
@@ -1551,7 +1619,7 @@ canal:canalFinal,
 link,
 visitas:Number(basic.view_count)||searchMeta?.visitas||0,
 likes:Number(basic.like_count)||0,
-duracion_segundos:Number(basic.duration)||searchMeta?.duracion||(!isAudio?(await obtenerDuracionYoutube(videoId)||(proveedores?await proveedores.obtenerDuracionProveedores(videoId):0)):0),
+duracion_segundos:await conLimite((async()=>{const ya=Number(basic.duration)||Number(searchMeta?.duracion)||0;if(ya)return ya;if(isAudio)return 0;const d=await obtenerDuracionYoutube(videoId).catch(()=>0);if(d)return d;return proveedores?await proveedores.obtenerDuracionProveedores(videoId).catch(()=>0):0;})(),3000,0),
 videoId:videoId,
 url_original:link,
 // Los URLs de googlevideo vienen amarrados a la IP que los resolvio
@@ -1560,36 +1628,17 @@ url_original:link,
 // Si el resolvedor fue googlevideo, se entrega la descarga pasando por /dl
 // (el bot baja desde la misma API, que streamea y reintentara con otra IP si hace falta); si fue
 // un tunnel de instancia publica (no amarrado), se deja el URL directo.
-descarga_directa:(()=>{
-try{
-// Dos casos necesitan pasar por /dl (que streamea server-side con User-Agent
-// de navegador y reintenta): googlevideo, que ata la URL a la IP que la
-// resolvio, y las instancias publicas (proxy_dl), que devuelven 403 a
-// cualquier UA que no sea de navegador (axios/python/undici incluidos).
-if(typeof media.url==='string'&&(media.proxy_dl===true||/googlevideo\.com/.test(new URL(media.url).host)||/savenow\.to$/.test(new URL(media.url).host))){
-const hostCab=(req.headers&&typeof req.headers.host==='string')?req.headers.host.trim():'';
-if(hostCab&&!hostCab.includes(' ')){
-const proto=(req.headers['x-forwarded-proto']||'').toString().split(',')[0].trim()==='http'?'http':'https';
-const claveReq=parsedUrl.searchParams.get('key')||(Array.isArray(req.headers['x-api-key'])?req.headers['x-api-key'][0]:req.headers['x-api-key'])||'';
-// savenow (y2down) tambien pasa por el wrapper: su download_url solo sirve
-// el archivo real a la IP que lo genero (a cualquier otra IP responde 200
-// con 942 bytes de HTML publicitario verificado en vivo) y ademas expira en
-// minutos. Con el wrapper, /dl re-resuelve server-side y streamea bytes
-// reales; la quality pedida viaja para que /dl mantenga la calidad (mux).
-const calidadWrapper=(!isAudio&&qualityParam&&/^(?:144|240|360|480|720|1080|1440|2160)p$/.test(String(qualityParam)))?'&quality='+encodeURIComponent(String(qualityParam)):'';
-return proto+'://'+hostCab+'/dl?query='+encodeURIComponent(videoId)+'&kind='+encodeURIComponent(isAudio?'audio':'video')+calidadWrapper+'&key='+encodeURIComponent(String(claveReq||''));
-}
-}
-}catch(e){console.log("[ytmp] wrapper descarga_directa fallo: "+String(e&&e.message||e).slice(0,120));}
-return media.url;
-})(),
+descarga_directa:descargaDirectaFinal,
 calidad:media.quality||'Audio/Best',
 ...(faltaClaveDl?{requiere_key:true,aviso:'descarga_directa pasa por /dl: agrega ?key= (o el header x-api-key) a esta misma llamada para que el enlace funcione.'}:{}),
 // El respaldo por instancia publica solo expone DASH separado para algunos
 // videos: se avisa para que el bot no entregue un video mudo sin saberlo.
 ...(media.sin_audio?{sin_audio:true,aviso_audio:'Este respaldo entrega el video sin pista de audio (la instancia publica solo expone DASH separado para este video).'}:{}),
 miniatura:`https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`
-});
+};
+// Guarda la respuesta resuelta para que el mismo video responda al instante.
+try{ytmpJsonCache.set(ytmpKeyCache,{expiresAt:Date.now()+YTMP_JSON_TTL_MS,cuerpo:cuerpoRespuesta,mediaUrl:typeof media.url==='string'?media.url:'',vaPorDl:(typeof media.url==='string'&&(media.proxy_dl===true||/googlevideo\.com/.test(new URL(media.url).host)||/savenow\.to$/.test(new URL(media.url).host))),media:media});if(ytmpJsonCache.size>100)ytmpJsonCache.delete(ytmpJsonCache.keys().next().value);}catch(e){}
+return sendJson(200,cuerpoRespuesta);
 }
 if(pathname==='/tiktok'||pathname==='/ttsearch'){
 try{
