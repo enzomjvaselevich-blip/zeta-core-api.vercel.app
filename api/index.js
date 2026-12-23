@@ -744,6 +744,9 @@ try{
 const parsedUrl=new URL(req.url||'/',`https://${req.headers.host||'api.invalid'}`);
 let pathname=parsedUrl.pathname.replace(/^\/api(?=\/|$)/,'');
 if(!pathname)pathname='/';
+// Alias compatibles con la API NEXURY (mismos nombres de ruta y parametros).
+const ALIAS_NEXURY={'/search/youtube':'/ytsearch','/ig':'/instagram','/twitter':'/xvideo','/cdn':'/dl','/youtube/v2':'/youtube','/ytvideo':'/ytmp4'};
+if(ALIAS_NEXURY[pathname])pathname=ALIAS_NEXURY[pathname];
 if(pathname==='/favicon.ico')return res.end();
 const esRutaAdmin=pathname==='/admin'||pathname.startsWith('/admin/')||pathname==='/ping'||pathname==='/fondo'||pathname==='/fondo-archivo'||pathname==='/musica'||pathname==='/musica-archivo';
 if(req.method!=='GET'&&req.method!=='HEAD'&&!esRutaAdmin){
@@ -770,7 +773,7 @@ return res.end(paginaDocs());
 if(secureApiLoadError&&pathname!=='/'&&pathname!==''&&pathname!=='/docs'&&pathname!=='/status'){
 return sendJson(500,{ok:false,code:'MODULE_LOAD_ERROR',message:'Error interno cargando un modulo de la API.',error:String(secureApiLoadError&&secureApiLoadError.message||secureApiLoadError).slice(0,300)});
 }
-const rawQuery=parsedUrl.searchParams.get('query')||parsedUrl.searchParams.get('url')||parsedUrl.searchParams.get('prompt')||'';
+const rawQuery=parsedUrl.searchParams.get('query')||parsedUrl.searchParams.get('url')||parsedUrl.searchParams.get('q')||parsedUrl.searchParams.get('prompt')||'';
 const query=rawQuery.trim();
 const qualityParam=parsedUrl.searchParams.get('quality')||'best';
 const limitParam=parsedUrl.searchParams.get('limit')||'5';
@@ -1377,10 +1380,13 @@ return streamMedia(req,res,sendJson,requestId,salida.url,{referer:'https://www.y
 return sendJson(502,{ok:false,error:'IP_BLOQUEADA',reintentar:true,message:'Ningun cliente pudo descargar desde este hosting. Vercel rota la IP de salida: reintentar suele funcionar.',intentos:[...intentos.slice(-6)]});
 }
 if(pathname==='/ytmp3'||pathname==='/ytmp4'||pathname==='/youtube'||pathname==='/ytsearch'){
+// Compatibilidad NEXURY: /youtube acepta ?type=audio|video y ?format=mp3|mp4.
+const esFormatoAudio=pathname==='/youtube'&&/^(audio|mp3|m4a)$/i.test(String(parsedUrl.searchParams.get('type')||parsedUrl.searchParams.get('format')||''));
+const isAudio=pathname==='/ytmp3'||esFormatoAudio;
 // Respuesta JSON ya resuelta para este video y tipo: se devuelve al instante.
 const ytmpCacheHit=()=>{
 if(!/^[a-zA-Z0-9_-]{11}$/.test(String(videoId||'')))return null;
-const clave=videoId+'|'+(pathname==='/ytmp3'?'audio':'video')+'|'+(parsedUrl.searchParams.get('quality')||'best');
+const clave=videoId+'|'+(isAudio?'audio':'video')+'|'+(parsedUrl.searchParams.get('quality')||'best');
 const guardado=ytmpJsonCache.get(clave);
 if(!guardado)return null;
 if(guardado.expiresAt<=Date.now()){ytmpJsonCache.delete(clave);return null;}
@@ -1425,7 +1431,8 @@ videoId=String(primer.videoId);
 searchMeta={titulo:primer.titulo||'',canal:primer.canal||'',visitas:Number(primer.visitas)||0,duracion:Number(primer.duracion)||0};
 }
 if(pathname==='/ytsearch'){
-const results=(await secureApi.buscarVideoYoutube(query,limit).catch(()=>[])).map((v)=>({
+const crudos=await secureApi.buscarVideoYoutube(query,limit).catch(()=>[]);
+const results=crudos.map((v)=>({
 videoId:v.videoId,
 title:v.titulo||'Desconocido',
 canal:v.canal||'Desconocido',
@@ -1435,9 +1442,64 @@ publicado:'N/A',
 url:`https://www.youtube.com/watch?v=${v.videoId}`,
 thumbnail:`https://i.ytimg.com/vi/${v.videoId}/maxresdefault.jpg`
 }));
-return sendJson(200,{ok:true,source:'youtube',query,total_resultados:results.length,resultados:results});
+// Compatibilidad NEXURY (/search/youtube): mismo arreglo en data/results con
+// los nombres de campo de esa API (id, author.name, duration.seconds...).
+const dataNexury=crudos.map((v)=>{
+const seg=Number(v.duracion)||0;const hh=Math.floor(seg/3600);const mm=Math.floor((seg%3600)/60);const ss=seg%60;
+const texto=seg>0?(hh>0?hh+':'+String(mm).padStart(2,'0'):String(mm))+':'+String(ss).padStart(2,'0'):'N/A';
+const thumb=`https://i.ytimg.com/vi/${v.videoId}/maxresdefault.jpg`;
+const url=`https://www.youtube.com/watch?v=${v.videoId}`;
+return {id:v.videoId,videoId:v.videoId,title:v.titulo||'Desconocido',author:{name:v.canal||'Desconocido'},views:Number(v.visitas)||0,duration:{seconds:seg,text:texto},thumb,thumbnail:thumb,url,likes:0,publicado:'N/A'};
+});
+return sendJson(200,{ok:true,status:true,source:'youtube',query,total_resultados:results.length,resultados:results,results:dataNexury,data:dataNexury});
 }
-const isAudio=pathname==='/ytmp3';
+// RESPUESTA RAPIDA (estilo NEXURY): el JSON de /ytmp3 y /ytmp4 entrega la
+// ficha y el enlace /dl sin resolver el media aca. /dl es el que scrapea,
+// muxea y entrega el archivo; antes esta ruta hacia esa misma resolucion y
+// tardaba 18-30s aunque solo se pidieran los datos.
+{
+const hitCache=ytmpCacheHit();
+if(hitCache)return hitCache;
+const linkRapido=`https://www.youtube.com/watch?v=${videoId}`;
+let tituloRapido=String(searchMeta&&searchMeta.titulo||'').trim();
+let canalRapido=String(searchMeta&&searchMeta.canal||'').trim();
+let duracionRapida=Number(searchMeta&&searchMeta.duracion)||0;
+const visitasRapidas=Number(searchMeta&&searchMeta.visitas)||0;
+const tareasRapidas=[];
+if(!tituloRapido||!canalRapido){
+tareasRapidas.push(fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(linkRapido)}&format=json`,{signal:AbortSignal.timeout(3500)}).then(r=>r.ok?r.json():null).then(oe=>{
+if(oe&&typeof oe.title==='string'&&oe.title)tituloRapido=tituloRapido||oe.title;
+if(oe&&typeof oe.author_name==='string'&&oe.author_name)canalRapido=canalRapido||oe.author_name;
+}).catch(()=>{}));
+}
+if(!duracionRapida&&!isAudio&&secureApi){
+tareasRapidas.push(conLimite(obtenerDuracionYoutube(videoId).catch(()=>0),4500,0).then(d=>{if(Number(d)>0)duracionRapida=Number(d);}));
+}
+if(tareasRapidas.length)await Promise.allSettled(tareasRapidas);
+const calidadRapida=isAudio?'Audio/Best':String(qualityParam||'best');
+const descargaRapida=armarDescargaDirecta(req,parsedUrl,videoId,isAudio,qualityParam,'https://www.googlevideo.com/proxy',true);
+const miniaturaRapida=`https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`;
+const cuerpoRapido={
+ok:true,
+status:true,
+tipo:isAudio?'Audio MP3':'Video MP4',
+titulo:tituloRapido||'Desconocido',
+canal:canalRapido||'Desconocido',
+link:linkRapido,
+visitas:visitasRapidas,
+likes:0,
+duracion_segundos:duracionRapida,
+videoId,
+url_original:linkRapido,
+descarga_directa:descargaRapida,
+calidad:calidadRapida,
+miniatura:miniaturaRapida,
+// Mismos nombres de campos que NEXURY para clientes que ya usan esa API.
+data:{id:videoId,videoId,title:tituloRapido||'Desconocido',author:canalRapido||'Desconocido',views:visitasRapidas,likes:0,duration:duracionRapida,thumbnail:miniaturaRapida,url:linkRapido,calidad:calidadRapida,download:{url:descargaRapida,quality:calidadRapida}}
+};
+try{ytmpJsonCache.set(videoId+'|'+(isAudio?'audio':'video')+'|'+qualityParam,{expiresAt:Date.now()+YTMP_JSON_TTL_MS,cuerpo:cuerpoRapido,mediaUrl:'',vaPorDl:true,isAudio,quality:qualityParam,media:{}});if(ytmpJsonCache.size>100)ytmpJsonCache.delete(ytmpJsonCache.keys().next().value);}catch(e){}
+return sendJson(200,cuerpoRapido);
+}
 // Capa 1 = scraping directo desde la IP de salida con sesion anonima y PO
 // token BotGuard generados en memoria (sin cookies ni instancias de terceros).
 // Presupuesto global 32s para dejar lugar al plan B (resultados alternativos
@@ -1690,7 +1752,7 @@ if(pathname==='/gacha/tirar'){
 return require('../lib/gacha-tirar')(req,res);
 }
 if(pathname==='/status'){
-return sendJson(200,{ok:true,servicio:'ZETA-CORE API',secureApi_cargada:!secureApiLoadError,secureApi_error:secureApiLoadError?String(secureApiLoadError&&secureApiLoadError.message||secureApiLoadError).slice(0,300):undefined,youtube_cookie_configurada:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie),youtube_cookie_vigente:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie)&&secureApi.cookieManualVigente()!==false,youtube_visitor_data_configurada:!!(process.env.YOUTUBE_VISITOR_DATA||process.env.youtube_visitor_data),precalentamiento:(secureApi.estadoPrecalentamiento&&typeof secureApi.estadoPrecalentamiento==='function')?secureApi.estadoPrecalentamiento():null,sesion_anonima:(secureApi.estadoSesionAnonima?typeof secureApi.estadoSesionAnonima==='function'?secureApi.estadoSesionAnonima():{activa:false}:{activa:false}),dl_key_configurada:!!(process.env.DL_KEY||process.env.dl_key),capas_activas:['scraping_directo','potoken_botguard','savetube','y2down','proveedores_publicos'],build:'proveedores-1',configuracion_dueno:'no requerida: la API auto-gestiona su sesion anonima y su PO token BotGuard en memoria, y cae a proveedores publicos de scraping (Piped/Invidious) sin cookies ni claves',admin_password_configurada:!!(process.env.ADMIN_PASSWORD||process.env.admin_password),endpoints:['/ytmp4','/ytmp3','/ytsearch','/tiktok','/ttsearch','/xvideo','/instagram','/facebook','/dl','/status']});
+return sendJson(200,{ok:true,servicio:'ZETA-CORE API',secureApi_cargada:!secureApiLoadError,secureApi_error:secureApiLoadError?String(secureApiLoadError&&secureApiLoadError.message||secureApiLoadError).slice(0,300):undefined,youtube_cookie_configurada:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie),youtube_cookie_vigente:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie)&&secureApi.cookieManualVigente()!==false,youtube_visitor_data_configurada:!!(process.env.YOUTUBE_VISITOR_DATA||process.env.youtube_visitor_data),precalentamiento:(secureApi.estadoPrecalentamiento&&typeof secureApi.estadoPrecalentamiento==='function')?secureApi.estadoPrecalentamiento():null,sesion_anonima:(secureApi.estadoSesionAnonima?typeof secureApi.estadoSesionAnonima==='function'?secureApi.estadoSesionAnonima():{activa:false}:{activa:false}),dl_key_configurada:!!(process.env.DL_KEY||process.env.dl_key),capas_activas:['scraping_directo','potoken_botguard','savetube','y2down','proveedores_publicos'],build:'proveedores-2',configuracion_dueno:'no requerida: la API auto-gestiona su sesion anonima y su PO token BotGuard en memoria, y cae a proveedores publicos de scraping (Piped/Invidious) sin cookies ni claves',admin_password_configurada:!!(process.env.ADMIN_PASSWORD||process.env.admin_password),endpoints:['/ytmp4','/ytmp3','/youtube','/ytsearch','/search/youtube','/tiktok','/ttsearch','/xvideo','/twitter','/instagram','/ig','/facebook','/dl','/cdn','/status']});
 }
 return sendJson(404,{ok:false,message:'Ruta no encontrada: '+pathname});
 }catch(error){
