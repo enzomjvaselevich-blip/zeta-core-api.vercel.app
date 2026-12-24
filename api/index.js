@@ -84,9 +84,8 @@ if(vaPorDl){
 const hostCab=(req.headers&&typeof req.headers.host==='string')?req.headers.host.trim():'';
 if(hostCab&&!hostCab.includes(' ')){
 const proto=(req.headers['x-forwarded-proto']||'').toString().split(',')[0].trim()==='http'?'http':'https';
-const claveReq=parsedUrl.searchParams.get('key')||(Array.isArray(req.headers['x-api-key'])?req.headers['x-api-key'][0]:req.headers['x-api-key'])||'';
 const calidadWrapper=(!isAudio&&qualityParam&&/^(?:144|240|360|480|720|1080|1440|2160)p$/.test(String(qualityParam)))?'&quality='+encodeURIComponent(String(qualityParam)):'';
-return proto+'://'+hostCab+'/dl?query='+encodeURIComponent(videoId)+'&kind='+encodeURIComponent(isAudio?'audio':'video')+calidadWrapper+'&key='+encodeURIComponent(String(claveReq||''));
+return proto+'://'+hostCab+'/dl?query='+encodeURIComponent(videoId)+'&kind='+encodeURIComponent(isAudio?'audio':'video')+calidadWrapper;
 }
 }
 }catch(e){console.log("[ytmp] wrapper descarga_directa fallo: "+String(e&&e.message||e).slice(0,120));}
@@ -830,13 +829,7 @@ return sendJson(400,{ok:false,message:`Limite invalido: "${limitParam}". Usa un 
 }
 if(pathname==='/dl'){
 // Proteccion por clave: si DL_KEY esta definida, exigir ?key= o header x-api-key.
-const dlKey=process.env.DL_KEY||'';
-if(dlKey){
-const provided=parsedUrl.searchParams.get('key')||(Array.isArray(req.headers['x-api-key'])?req.headers['x-api-key'][0]:req.headers['x-api-key'])||'';
-if(provided!==dlKey){
-return sendJson(401,{ok:false,dl_key_requerida:true,message:'Clave invalida o ausente. Pasa ?key= o el header x-api-key (la misma clave que mandes al pedir /ytmp4 o /ytmp3).'});
-}
-}
+// Sin clave: /dl es libre.
 const kind=(parsedUrl.searchParams.get('kind')||'video').toLowerCase();
 if(!DL_KINDS.includes(kind)){
 return sendJson(400,{ok:false,message:'Parametro kind invalido. Usa audio, video, tiktok, x, instagram o facebook.'});
@@ -1785,7 +1778,7 @@ const link=`https://www.youtube.com/watch?v=${videoId}`;
 // JSON (requiere_key) en vez de devolver un link que muere sin explicacion.
 const dlKeyServidor=process.env.DL_KEY||'';
 const claveEnviada=parsedUrl.searchParams.get('key')||(Array.isArray(req.headers['x-api-key'])?req.headers['x-api-key'][0]:req.headers['x-api-key'])||'';
-const faltaClaveDl=!!dlKeyServidor&&claveEnviada!==dlKeyServidor;
+const faltaClaveDl=false;
 const ytmpKeyCache=videoId+'|'+(isAudio?'audio':'video')+'|'+qualityParam;
 const ytmpCacheHitFinal=ytmpJsonCache.get(ytmpKeyCache);
 if(ytmpCacheHitFinal&&ytmpCacheHitFinal.expiresAt>Date.now()){
