@@ -57,7 +57,7 @@ const VALID_LIMIT=/^\d+$/;
 const LIMIT_MIN=1;
 const LIMIT_MAX=20;
 const BROWSER_UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-const DL_KINDS=['audio','video','tiktok','x','instagram','facebook'];
+const DL_KINDS=['audio','video','tiktok','x','instagram','facebook','mediafire'];
 // Cache de la resolucion del player de YouTube para /dl: los enlaces de
 // googlevideo duran ~6h; guardarlos 30 min evita re-resolver en cada pedido.
 const dlMediaCache=new Map();
@@ -817,7 +817,7 @@ const query=rawQuery.trim();
 const qualityParam=parsedUrl.searchParams.get('quality')||'best';
 const limitParam=parsedUrl.searchParams.get('limit')||'5';
 const isSearchRoute=['/ytsearch','/ttsearch'].includes(pathname);
-if(!query&&['/ytmp3','/ytmp4','/youtube','/ytsearch','/tiktok','/ttsearch','/xvideo','/instagram','/facebook','/dl','/spotify'].includes(pathname)){
+if(!query&&['/ytmp3','/ytmp4','/youtube','/ytsearch','/tiktok','/ttsearch','/xvideo','/instagram','/facebook','/dl','/spotify','/mediafire'].includes(pathname)){
 return sendJson(400,{ok:false,message:'Falta el parametro query o url'});
 }
 if(!isSearchRoute&&pathname!=='/'&&!VALID_QUALITY.test(qualityParam)){
@@ -832,7 +832,7 @@ if(pathname==='/dl'){
 // Sin clave: /dl es libre.
 const kind=(parsedUrl.searchParams.get('kind')||'video').toLowerCase();
 if(!DL_KINDS.includes(kind)){
-return sendJson(400,{ok:false,message:'Parametro kind invalido. Usa audio, video, tiktok, x, instagram o facebook.'});
+return sendJson(400,{ok:false,message:'Parametro kind invalido. Usa audio, video, tiktok, x, instagram, facebook o mediafire.'});
 }
 if(kind==='tiktok'||kind==='x'){
 const {extractTikTokVideo}=require('./documentos/tiktok');
@@ -927,6 +927,16 @@ if(ultimoError){
 return sendJson(404,{ok:false,error:'SIN_MEDIA',message:String(ultimoError&&ultimoError.message||ultimoError).slice(0,200)});
 }
 return sendJson(404,debugProbes?{ok:false,error:'SIN_MEDIA_DESCARGABLE',message:'La plataforma expuso el video pero el archivo no responde como video descargable desde este hosting (puede requerir sesion iniciada).',probes:debugProbes}:{ok:false,error:'SIN_MEDIA_DESCARGABLE',message:'La plataforma expuso el video pero el archivo no responde como video descargable desde este hosting (puede requerir sesion iniciada).'});
+}
+if(kind==='mediafire'){
+let data;
+try{
+const {resolverMediafire}=require('../lib/mediafire');
+data=await resolverMediafire(query);
+}catch(e){
+return sendJson(Number(e&&e.statusCode)>=400&&Number(e&&e.statusCode)<=599?Number(e.statusCode):502,{ok:false,message:String(e&&e.message||'No se pudo resolver MediaFire').slice(0,200),reintentar:true});
+}
+return streamMedia(req,res,sendJson,requestId,data.descarga_directa,{referer:data.link,filename:data.nombre});
 }
 // kind audio|video -> YouTube: sistema 100% scraping en 3 capas, sin proxy.
 // CAPA 1: clientes Innertube directos desde la IP de salida de Vercel, con
@@ -1876,6 +1886,15 @@ return sendJson(200,data);
 return sendJson(404,{ok:false,error:{message:String(e&&e.message||e).slice(0,220)}});
 }
 }
+if(pathname==='/mediafire'){
+try{
+const {resolverMediafire}=require('../lib/mediafire');
+return sendJson(200,await resolverMediafire(query));
+}catch(e){
+const codigo=Number(e&&e.statusCode)>=400&&Number(e&&e.statusCode)<=599?Number(e.statusCode):502;
+return sendJson(codigo,{ok:false,message:String(e&&e.message||'No se pudo resolver MediaFire').slice(0,200),error:String(e&&e.message||e).slice(0,200)});
+}
+}
 if(pathname==='/spotify'){
 try{
 const {fetchSpotifyAudio}=require('./documentos/spotify');
@@ -1891,7 +1910,7 @@ if(pathname==='/gacha/tirar'){
 return require('../lib/gacha-tirar')(req,res);
 }
 if(pathname==='/status'){
-return sendJson(200,{ok:true,servicio:'ZETA-CORE API',secureApi_cargada:!secureApiLoadError,secureApi_error:secureApiLoadError?String(secureApiLoadError&&secureApiLoadError.message||secureApiLoadError).slice(0,300):undefined,youtube_cookie_configurada:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie),youtube_cookie_vigente:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie)&&secureApi.cookieManualVigente()!==false,youtube_visitor_data_configurada:!!(process.env.YOUTUBE_VISITOR_DATA||process.env.youtube_visitor_data),precalentamiento:(secureApi.estadoPrecalentamiento&&typeof secureApi.estadoPrecalentamiento==='function')?secureApi.estadoPrecalentamiento():null,sesion_anonima:(secureApi.estadoSesionAnonima?typeof secureApi.estadoSesionAnonima==='function'?secureApi.estadoSesionAnonima():{activa:false}:{activa:false}),dl_key_configurada:!!(process.env.DL_KEY||process.env.dl_key),capas_activas:['scraping_directo','potoken_botguard','savetube','y2down','proveedores_publicos'],build:'proveedores-2',configuracion_dueno:'no requerida: la API auto-gestiona su sesion anonima y su PO token BotGuard en memoria, y cae a proveedores publicos de scraping (Piped/Invidious) sin cookies ni claves',admin_password_configurada:!!(process.env.ADMIN_PASSWORD||process.env.admin_password),endpoints:['/ytmp4','/ytmp3','/youtube','/ytsearch','/search/youtube','/tiktok','/ttsearch','/xvideo','/twitter','/instagram','/ig','/facebook','/dl','/cdn','/status']});
+return sendJson(200,{ok:true,servicio:'ZETA-CORE API',secureApi_cargada:!secureApiLoadError,secureApi_error:secureApiLoadError?String(secureApiLoadError&&secureApiLoadError.message||secureApiLoadError).slice(0,300):undefined,youtube_cookie_configurada:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie),youtube_cookie_vigente:!!(process.env.YOUTUBE_COOKIE||process.env.youtube_cookie)&&secureApi.cookieManualVigente()!==false,youtube_visitor_data_configurada:!!(process.env.YOUTUBE_VISITOR_DATA||process.env.youtube_visitor_data),precalentamiento:(secureApi.estadoPrecalentamiento&&typeof secureApi.estadoPrecalentamiento==='function')?secureApi.estadoPrecalentamiento():null,sesion_anonima:(secureApi.estadoSesionAnonima?typeof secureApi.estadoSesionAnonima==='function'?secureApi.estadoSesionAnonima():{activa:false}:{activa:false}),dl_key_configurada:!!(process.env.DL_KEY||process.env.dl_key),capas_activas:['scraping_directo','potoken_botguard','savetube','y2down','proveedores_publicos'],build:'proveedores-2',configuracion_dueno:'no requerida: la API auto-gestiona su sesion anonima y su PO token BotGuard en memoria, y cae a proveedores publicos de scraping (Piped/Invidious) sin cookies ni claves',admin_password_configurada:!!(process.env.ADMIN_PASSWORD||process.env.admin_password),endpoints:['/ytmp4','/ytmp3','/youtube','/ytsearch','/search/youtube','/tiktok','/ttsearch','/xvideo','/twitter','/instagram','/ig','/facebook','/dl','/cdn','/mediafire','/status']});
 }
 return sendJson(404,{ok:false,message:'Ruta no encontrada: '+pathname});
 }catch(error){
