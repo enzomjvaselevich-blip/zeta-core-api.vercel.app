@@ -458,6 +458,46 @@ return seg;
 }catch(e){return 0;}
 }
 
+// Datos publicos del video (titulo, canal, vistas, likes, duracion y fecha)
+// leidos de la pagina watch de YouTube; oEmbed como respaldo de titulo/canal.
+const datosVideoCache=new Map();
+async function obtenerDatosVideoYoutube(videoId){
+const cacheado=datosVideoCache.get(videoId);
+if(cacheado&&cacheado.expiresAt>Date.now())return cacheado.datos;
+const datos={titulo:'',canal:'',visitas:0,likes:0,duracion:0,publicacion:''};
+try{
+const r=await fetch('https://www.youtube.com/watch?v='+videoId+'&hl=es&gl=ES&bpctr=9999999999',{headers:{'User-Agent':BROWSER_UA,'Accept-Language':'es-AR,es;q=0.9,en;q=0.8',Cookie:'SOCS=CAI; CONSENT=YES+cb.20210328-17-p0.en+FX+678'},signal:AbortSignal.timeout(3500)});
+if(r.ok){
+const t=await r.text();
+const num=(v)=>Number(String(v||'').replace(/[^\d]/g,''))||0;
+const iDet=t.indexOf('"videoDetails":{');
+const bloque=iDet>=0?t.slice(iDet,iDet+2500):'';
+const mTit=bloque.match(/"title":"((?:[^"\\]|\\.)*)"/);
+const mAut=bloque.match(/"author":"((?:[^"\\]|\\.)*)"/);
+const mVistas=t.match(/"viewCount":"(\d+)"/);
+const mLikes=t.match(/"likeCount":"?(\d+)"?/);
+const mDur=t.match(/"lengthSeconds":"(\d+)"/);
+const mPub=t.match(/"publishDate":"([^"]+)"/);
+const limpiar=(x)=>{try{return JSON.parse('"'+x+'"');}catch(e){return x||'';}};
+if(mTit)datos.titulo=String(limpiar(mTit[1])).trim();
+if(mAut)datos.canal=String(limpiar(mAut[1])).trim();
+if(mVistas)datos.visitas=num(mVistas[1]);
+if(mLikes)datos.likes=num(mLikes[1]);
+if(mDur)datos.duracion=num(mDur[1]);
+if(mPub)datos.publicacion=String(mPub[1]).slice(0,10);
+}
+}catch(e){}
+if(!datos.titulo||!datos.canal){
+try{
+const oe=await fetch('https://www.youtube.com/oembed?url='+encodeURIComponent('https://www.youtube.com/watch?v='+videoId)+'&format=json',{signal:AbortSignal.timeout(2500)}).then(r=>r.json());
+if(!datos.titulo&&typeof oe.title==='string'&&oe.title)datos.titulo=oe.title;
+if(!datos.canal&&typeof oe.author_name==='string'&&oe.author_name)datos.canal=oe.author_name;
+}catch(e){}
+}
+if(datos.titulo||datos.canal||datos.visitas||datos.likes||datos.duracion)datosVideoCache.set(videoId,{datos,expiresAt:Date.now()+60*60*1000});
+return datos;
+}
+
 // Tamano total del stream via Range bytes=0-0 (googlevideo soporta 206).
 // Devuelve 0 si no soporta rangos: la bajada caera a single-stream.
 async function totalStream(mediaUrl){
@@ -1132,6 +1172,98 @@ return null;
 if(kind==='video'){
 const esHead=req.method==='HEAD';
 const bin=binFfmpeg();
+// Proveedor directo de MP4 completo (archivo ya armado en H.264/AAC): se baja
+// a disco, se valida caja por caja (cierra exacto en EOF) y se entrega igual
+// que el mux propio. Es la via rapida cuando YouTube bloquea la IP del hosting.
+const correrFfmpegBin=(binario,args,ms)=>new Promise((resolvio)=>{
+let hecho=false;
+try{
+const hijo=require('node:child_process').spawn(binario,args,{stdio:['ignore','ignore','ignore']});
+const alarma=setTimeout(()=>{try{hijo.kill('SIGKILL');}catch(e){}},ms);
+hijo.on('error',()=>{if(hecho)return;hecho=true;clearTimeout(alarma);resolvio(-1);});
+hijo.on('exit',(c)=>{if(hecho)return;hecho=true;clearTimeout(alarma);resolvio(Number(c===null?-1:c));});
+}catch(e){resolvio(-1);}
+});
+const esMp4H264=(archivo)=>{
+let fd=null;
+try{
+fd=nodeFs.openSync(archivo,'r');
+const tam=Math.min(nodeFs.fstatSync(fd).size,2*1024*1024);
+const buf=Buffer.alloc(tam);
+nodeFs.readSync(fd,buf,0,tam,0);
+return buf.indexOf('avc1')>=0;
+}catch(e){return false;}
+finally{try{if(fd!==null)nodeFs.closeSync(fd);}catch(e){}}
+};
+const bajarVideoProveedorDirecto=async(vid,calidadPedida)=>{
+const UA_PROV='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const hPedida=/^(?:144|240|360|480|720|1080|1440|2160)p$/.test(calidadPedida)?Number(calidadPedida.slice(0,-1)):0;
+const qBase=hPedida>=1080?'1080':hPedida>360?'720':'360';
+const calidades=[...new Set([qBase,'720','360'])];
+const bases=['https://ytv.xspace-tech.eu.cc','https://ytv.xcasper.space'];
+const bin=binFfmpeg();
+let ultimo='';
+for(const q of calidades){
+if(Date.now()>dlDeadline-7000)break;
+for(const base of bases){
+const carpeta=nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(),'prov-'));
+const archivo=nodePath.join(carpeta,'proveedor.mp4');
+const controlador=new AbortController();
+const recorteMs=Math.max(10000,dlDeadline-Date.now()-5000);
+const alarma=setTimeout(()=>{try{controlador.abort(new Error('proveedor timeout'));}catch(e){}},recorteMs);
+try{
+const url=base+'/api/download/'+encodeURIComponent(vid)+'?format=mp4&quality='+q;
+const r=await fetch(url,{headers:{'User-Agent':UA_PROV,Referer:'https://y2mate.com/',Accept:'*/*'},redirect:'follow',signal:controlador.signal});
+const tipo=String(r.headers.get('content-type')||'');
+if(!r.ok||!r.body||/json|html|text/i.test(tipo)){try{await r.body?.cancel();}catch(e){}throw new Error('HTTP '+r.status+' '+(tipo||'sin tipo'));}
+const salida=nodeFs.createWriteStream(archivo);
+let bytes=0;
+const lector=r.body.getReader();
+await new Promise((resolvio,rechazo)=>{
+const seguir=async()=>{
+try{
+const p=await lector.read();
+if(p.done){salida.end(()=>resolvio(bytes));return;}
+bytes+=p.value.length;
+if(bytes>1900*1048576){try{await lector.cancel();}catch(e){}salida.destroy();rechazo(new Error('supera 1900MB'));return;}
+if(!salida.write(p.value)){salida.once('drain',seguir);}else{setImmediate(seguir);}
+}catch(e){salida.destroy();rechazo(e);}
+};
+seguir();
+});
+clearTimeout(alarma);
+if(bytes<10240)throw new Error('archivo vacio');
+let fFinal=archivo;
+if(!mp4CierraEnEof(fFinal)||!esMp4H264(fFinal)){
+if(!bin)throw new Error('sin ffmpeg');
+const fArreglado=nodePath.join(carpeta,'arreglado.mp4');
+let codigo=-1;
+if(mp4CierraEnEof(fFinal)){
+codigo=await correrFfmpegBin(bin,['-y','-i',fFinal,'-c:v','libx264','-preset','ultrafast','-crf','23','-pix_fmt','yuv420p','-threads','0','-c:a','aac','-b:a','128k','-movflags','+faststart',fArreglado],Math.max(15000,dlDeadline-Date.now()-3000));
+}else{
+codigo=await correrFfmpegBin(bin,['-y','-i',fFinal,'-c','copy','-movflags','+faststart',fArreglado],20000);
+if(!(codigo===0&&nodeFs.existsSync(fArreglado)&&mp4CierraEnEof(fArreglado)&&esMp4H264(fArreglado))){
+try{nodeFs.rmSync(fArreglado,{force:true});}catch(e){}
+codigo=await correrFfmpegBin(bin,['-y','-i',fFinal,'-c:v','libx264','-preset','ultrafast','-crf','23','-pix_fmt','yuv420p','-threads','0','-c:a','aac','-b:a','128k','-movflags','+faststart',fArreglado],Math.max(15000,dlDeadline-Date.now()-3000));
+}
+}
+if(codigo!==0||!nodeFs.existsSync(fArreglado)||!mp4CierraEnEof(fArreglado)||!esMp4H264(fArreglado))throw new Error('archivo invalido tras ffmpeg');
+fFinal=fArreglado;
+}
+const peso=nodeFs.statSync(fFinal).size;
+intentos.push({capa:'proveedor_directo',objetivo:q+'p',resultado:'ok '+Math.round(peso/1048576)+'MB validado',ms:Date.now()-tInicioDl});
+console.log('[dl] proveedor directo ok '+q+'p '+Math.round(peso/1048576)+'MB total='+(Date.now()-tInicioDl)+'ms');
+return {ok:true,archivo:fFinal,carpeta,peso,calidad:q+'p'};
+}catch(e){
+clearTimeout(alarma);
+ultimo=String(e&&e.message||e).slice(0,110);
+borrarCarpetaTemp(carpeta);
+}
+}
+}
+intentos.push({capa:'proveedor_directo',objetivo:qBase+'p',resultado:'fallo: '+ultimo,ms:Date.now()-tInicioDl});
+return null;
+};
 const entregarArchivoVideo=(mux,cacheable,clave)=>{
 if(cacheable)guardarArchivoMuxCache(clave,mux);
 if(esHead){
@@ -1311,7 +1443,8 @@ return entregarArchivoVideo(cacheMux,false,'');
 }
 // 2) escalera de mux por altura: la pedida primero, luego degradacion (un
 // video completo en 360p vale mas que uno truncado en 1080p).
-let mux=await intentarMuxLadder(videoId);
+let mux=await bajarVideoProveedorDirecto(videoId,calidadPedido);
+if(!mux)mux=await intentarMuxLadder(videoId);
 // 3) progresivo itag 18 bajado COMPLETO a disco + validado (sin remux si la
 // estructura ya cierra).
 if(!mux)mux=await bajarProgresivoValidado(videoId);
@@ -1698,6 +1831,19 @@ calidad:media.quality||'Audio/Best',
 ...(media.sin_audio?{sin_audio:true,aviso_audio:'Este respaldo entrega el video sin pista de audio (la instancia publica solo expone DASH separado para este video).'}:{}),
 miniatura:`https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`
 };
+// Completa la ficha con datos reales de YouTube (vistas, likes, duracion,
+// fecha) cuando el extractor no los trajo.
+try{
+const extraDatos=await conLimite(obtenerDatosVideoYoutube(videoId),4000,null);
+if(extraDatos){
+if(extraDatos.titulo&&(!cuerpoRespuesta.titulo||cuerpoRespuesta.titulo==='Desconocido'))cuerpoRespuesta.titulo=extraDatos.titulo;
+if(extraDatos.canal&&(!cuerpoRespuesta.canal||cuerpoRespuesta.canal==='Desconocido'))cuerpoRespuesta.canal=extraDatos.canal;
+if(!cuerpoRespuesta.visitas&&extraDatos.visitas)cuerpoRespuesta.visitas=extraDatos.visitas;
+if(!cuerpoRespuesta.likes&&extraDatos.likes)cuerpoRespuesta.likes=extraDatos.likes;
+if(!cuerpoRespuesta.duracion_segundos&&extraDatos.duracion)cuerpoRespuesta.duracion_segundos=extraDatos.duracion;
+if(extraDatos.publicacion)cuerpoRespuesta.publicacion=extraDatos.publicacion;
+}
+}catch(e){}
 // Guarda la respuesta resuelta para que el mismo video responda al instante.
 try{ytmpJsonCache.set(ytmpKeyCache,{expiresAt:Date.now()+YTMP_JSON_TTL_MS,cuerpo:cuerpoRespuesta,mediaUrl:typeof media.url==='string'?media.url:'',vaPorDl:(typeof media.url==='string'&&(media.proxy_dl===true||/googlevideo\.com/.test(new URL(media.url).host)||/savenow\.to$/.test(new URL(media.url).host))),media:media});if(ytmpJsonCache.size>100)ytmpJsonCache.delete(ytmpJsonCache.keys().next().value);}catch(e){}
 return sendJson(200,cuerpoRespuesta);
